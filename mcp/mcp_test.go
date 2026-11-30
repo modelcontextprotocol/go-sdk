@@ -4052,6 +4052,75 @@ func TestSubscriptionsListen_TeardownRetiresOwnRegistration(t *testing.T) {
 	})
 }
 
+// TestUnsubscribeHandlerError verifies that an UnsubscribeHandler error
+// refuses a legacy resources/unsubscribe but does not keep an ended listen
+// registered, and that the handler gets a live context at listen teardown.
+func TestUnsubscribeHandlerError(t *testing.T) {
+	const uri = "file:///r1"
+	for _, tc := range []struct {
+		name               string
+		version            string
+		wantUnsubscribeErr bool
+		wantSubscribed     bool
+		wantDeadline       bool
+	}{
+		{"ended listen", protocolVersion20260728, false, false, true},
+		{"legacy unsubscribe", protocolVersion20251125, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			type handlerCtx struct {
+				err         error
+				hasDeadline bool
+			}
+			got := make(chan handlerCtx, 1)
+			server := NewServer(testImpl, &ServerOptions{
+				SubscribeHandler: func(context.Context, *SubscribeRequest) error { return nil },
+				UnsubscribeHandler: func(ctx context.Context, _ *UnsubscribeRequest) error {
+					_, ok := ctx.Deadline()
+					got <- handlerCtx{ctx.Err(), ok}
+					return errors.New("boom")
+				},
+			})
+			server.AddResource(&Resource{Name: "r1", URI: uri}, nil)
+			ct, st := NewInMemoryTransports()
+			ss, err := server.Connect(ctx, st, nil)
+			if err != nil {
+				t.Fatalf("server connect: %v", err)
+			}
+			defer ss.Close()
+			client := NewClient(testImpl, nil)
+			cs, err := client.Connect(ctx, ct,
+				&ClientSessionOptions{ProtocolVersion: tc.version})
+			if err != nil {
+				t.Fatalf("client connect: %v", err)
+			}
+			defer cs.Close()
+			if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			waitForResourceSubscription(t, server, uri, true)
+			err = cs.Unsubscribe(ctx, &UnsubscribeParams{URI: uri})
+			if gotErr := err != nil; gotErr != tc.wantUnsubscribeErr {
+				t.Fatalf("Unsubscribe error = %v, want error: %t", err, tc.wantUnsubscribeErr)
+			}
+			var gotCtx handlerCtx
+			select {
+			case gotCtx = <-got:
+			case <-time.After(5 * time.Second):
+				t.Fatal("UnsubscribeHandler was not called")
+			}
+			if gotCtx.err != nil {
+				t.Errorf("handler context: got err %v, want nil", gotCtx.err)
+			}
+			if tc.wantDeadline && !gotCtx.hasDeadline {
+				t.Error("handler context: got no deadline, want one")
+			}
+			waitForResourceSubscription(t, server, uri, tc.wantSubscribed)
+		})
+	}
+}
+
 // waitListens waits until the server session has exactly n listens in
 // flight, which is how a test knows that a cancelled listen has finished
 // unwinding.
