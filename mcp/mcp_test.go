@@ -3154,6 +3154,16 @@ func resourceSubServer(t *testing.T, subCh, unsubCh chan string) *Server {
 	return s
 }
 
+// The subscription callbacks run before the server updates its registry.
+func waitForResourceSubscription(t *testing.T, server *Server, uri string, subscribed bool) {
+	t.Helper()
+	waitUntil(t, 5*time.Second, fmt.Sprintf("%s subscribed=%t", uri, subscribed), func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return (len(server.resourceSubscriptions[uri]) > 0) == subscribed
+	})
+}
+
 // resourceSubClient returns a client wired to push every listen
 // acknowledgment and every resource update it receives into events, tagged
 // with the kind ("ack" or "updated") and the subscription ID from _meta.
@@ -3241,6 +3251,7 @@ func TestResourceSubscriptions_Streamable(t *testing.T) {
 		t.Fatal("timed out waiting for SubscribeHandler")
 	}
 
+	waitForResourceSubscription(t, server, "file:///r1", true)
 	server.ResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: "file:///r1"})
 	select {
 	case e := <-events:
@@ -3315,6 +3326,7 @@ func TestResourceSubscriptions_InMemory(t *testing.T) {
 	}
 	waitURI(subCh, "file:///r1")
 
+	waitForResourceSubscription(t, server, "file:///r1", true)
 	server.ResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: "file:///r1"})
 	select {
 	case e := <-events:
@@ -3336,9 +3348,8 @@ func TestResourceSubscriptions_InMemory(t *testing.T) {
 	}
 	waitURI(unsubCh, "file:///r1")
 
-	// Updates for an unsubscribed URI MUST NOT be delivered. Give the server
-	// a moment to process the cancellation first.
-	time.Sleep(50 * time.Millisecond)
+	// Updates for an unsubscribed URI MUST NOT be delivered.
+	waitForResourceSubscription(t, server, "file:///r1", false)
 	server.ResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: "file:///r1"})
 	select {
 	case e := <-events:
@@ -4039,6 +4050,75 @@ func TestSubscriptionsListen_TeardownRetiresOwnRegistration(t *testing.T) {
 		_, inPrompt := server.promptChangeSubscriptions[ss]
 		return !inTool && !inPrompt
 	})
+}
+
+// TestUnsubscribeHandlerError verifies that an UnsubscribeHandler error
+// refuses a legacy resources/unsubscribe but does not keep an ended listen
+// registered, and that the handler gets a live context at listen teardown.
+func TestUnsubscribeHandlerError(t *testing.T) {
+	const uri = "file:///r1"
+	for _, tc := range []struct {
+		name               string
+		version            string
+		wantUnsubscribeErr bool
+		wantSubscribed     bool
+		wantDeadline       bool
+	}{
+		{"ended listen", protocolVersion20260728, false, false, true},
+		{"legacy unsubscribe", protocolVersion20251125, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			type handlerCtx struct {
+				err         error
+				hasDeadline bool
+			}
+			got := make(chan handlerCtx, 1)
+			server := NewServer(testImpl, &ServerOptions{
+				SubscribeHandler: func(context.Context, *SubscribeRequest) error { return nil },
+				UnsubscribeHandler: func(ctx context.Context, _ *UnsubscribeRequest) error {
+					_, ok := ctx.Deadline()
+					got <- handlerCtx{ctx.Err(), ok}
+					return errors.New("boom")
+				},
+			})
+			server.AddResource(&Resource{Name: "r1", URI: uri}, nil)
+			ct, st := NewInMemoryTransports()
+			ss, err := server.Connect(ctx, st, nil)
+			if err != nil {
+				t.Fatalf("server connect: %v", err)
+			}
+			defer ss.Close()
+			client := NewClient(testImpl, nil)
+			cs, err := client.Connect(ctx, ct,
+				&ClientSessionOptions{ProtocolVersion: tc.version})
+			if err != nil {
+				t.Fatalf("client connect: %v", err)
+			}
+			defer cs.Close()
+			if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			waitForResourceSubscription(t, server, uri, true)
+			err = cs.Unsubscribe(ctx, &UnsubscribeParams{URI: uri})
+			if gotErr := err != nil; gotErr != tc.wantUnsubscribeErr {
+				t.Fatalf("Unsubscribe error = %v, want error: %t", err, tc.wantUnsubscribeErr)
+			}
+			var gotCtx handlerCtx
+			select {
+			case gotCtx = <-got:
+			case <-time.After(5 * time.Second):
+				t.Fatal("UnsubscribeHandler was not called")
+			}
+			if gotCtx.err != nil {
+				t.Errorf("handler context: got err %v, want nil", gotCtx.err)
+			}
+			if tc.wantDeadline && !gotCtx.hasDeadline {
+				t.Error("handler context: got no deadline, want one")
+			}
+			waitForResourceSubscription(t, server, uri, tc.wantSubscribed)
+		})
+	}
 }
 
 // waitListens waits until the server session has exactly n listens in
@@ -5179,5 +5259,21 @@ func TestResourceSubscriptions_GenGuard(t *testing.T) {
 	// Clearing an absent URI is a no-op, not a panic.
 	if cs.clearResourceSubIfGen("file:///gone", 1) {
 		t.Fatal("clearing an absent URI reported a deletion")
+	}
+}
+
+func TestCustomMethodRegistrationPreservesReaders(t *testing.T) {
+	c := NewClient(testImpl, nil)
+	session := &ClientSession{client: c}
+	before := session.sendingMethodInfos()
+	const method = "example/custom"
+	if err := AddSendingCustomMethod[*ListToolsParams, *ListToolsResult](c, method); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := before[method]; ok {
+		t.Fatal("registration changed a previously returned method map")
+	}
+	if _, ok := session.sendingMethodInfos()[method]; !ok {
+		t.Fatal("new reader did not see the registration")
 	}
 }
