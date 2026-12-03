@@ -315,9 +315,6 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 	if err != nil {
 		return nil, err
 	}
-	// Authorize at most once per handshake: a fallback initialize reuses the
-	// credentials acquired for server/discover (#1423).
-	ctx = context.WithValue(ctx, authorizedContextKey{}, new(atomic.Bool))
 
 	protocolVersion := latestProtocolVersion
 	if opts != nil && opts.ProtocolVersion != "" {
