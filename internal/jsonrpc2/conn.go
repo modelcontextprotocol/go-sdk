@@ -541,6 +541,9 @@ func (c *Connection) Close() error {
 // readIncoming collects inbound messages from the reader and delivers them, either responding
 // to outgoing calls or feeding requests to the queue.
 func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter Preempter) {
+	// Incoming requests, notifications included, are derived from reqCtx so
+	// that they can all be cancelled when the reader stops.
+	reqCtx, cancelRequests := context.WithCancelCause(ctx)
 	var err error
 	for {
 		var msg Message
@@ -551,7 +554,7 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 
 		switch msg := msg.(type) {
 		case *Request:
-			c.acceptRequest(ctx, msg, preempter)
+			c.acceptRequest(reqCtx, msg, preempter)
 
 		case *Response:
 			c.updateInFlight(func(s *inFlightState) {
@@ -584,9 +587,7 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 		// response either, so parked handlers have nothing useful left to do.
 		// The cause is the read error, typically io.EOF from the peer
 		// disconnecting.
-		for _, r := range s.incomingByID {
-			r.cancel(err)
-		}
+		cancelRequests(err)
 	})
 }
 
@@ -702,11 +703,12 @@ func (c *Connection) handleAsync() {
 			return
 		}
 
-		// Only deliver to the Handler if not already canceled. If the request
-		// was canceled with a cause (e.g. a write failure cancels every
+		// Only deliver a call to the Handler if not already canceled. If the
+		// request was canceled with a cause (e.g. a write failure cancels every
 		// in-flight request), report that cause rather than the bare
-		// context.Canceled.
-		if err := req.ctx.Err(); err != nil {
+		// context.Canceled. A notification already read is still delivered,
+		// with its canceled context, since it needs no response.
+		if err := req.ctx.Err(); err != nil && req.IsCall() {
 			if cause := context.Cause(req.ctx); cause != nil {
 				err = cause
 			}

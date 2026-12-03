@@ -5277,3 +5277,65 @@ func TestCustomMethodRegistrationPreservesReaders(t *testing.T) {
 		t.Fatal("new reader did not see the registration")
 	}
 }
+
+// TestNotificationHandlerCancelledOnDisconnect verifies that a notification
+// handler waiting on its context is cancelled when the peer goes away, so that
+// the session's Wait returns (modelcontextprotocol/go-sdk#1565).
+func TestNotificationHandlerCancelledOnDisconnect(t *testing.T) {
+	for _, side := range []string{"server", "client"} {
+		t.Run(side, func(t *testing.T) {
+			ctx := context.Background()
+			impl := &Implementation{Name: "test", Version: "v0.0.1"}
+			started := make(chan struct{})
+			cancelled := make(chan error, 1)
+			park := func(ctx context.Context) {
+				close(started)
+				<-ctx.Done()
+				cancelled <- context.Cause(ctx)
+			}
+			server := NewServer(impl, &ServerOptions{
+				ProgressNotificationHandler: func(ctx context.Context, _ *ProgressNotificationServerRequest) { park(ctx) },
+			})
+			client := NewClient(impl, &ClientOptions{
+				ProgressNotificationHandler: func(ctx context.Context, _ *ProgressNotificationClientRequest) { park(ctx) },
+			})
+
+			clientToServerR, clientToServerW := io.Pipe()
+			serverToClientR, serverToClientW := io.Pipe()
+			ss, err := server.Connect(ctx, &IOTransport{Reader: clientToServerR, Writer: serverToClientW}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs, err := client.Connect(ctx, &IOTransport{Reader: serverToClientR, Writer: clientToServerW}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			params := &ProgressNotificationParams{ProgressToken: "p", Progress: 1}
+			var wait func() error
+			if side == "server" {
+				go cs.NotifyProgress(ctx, params)
+				<-started
+				clientToServerW.Close() // the client goes away
+				wait = ss.Wait
+			} else {
+				go ss.NotifyProgress(ctx, params)
+				<-started
+				serverToClientW.Close() // the server goes away
+				wait = cs.Wait
+			}
+
+			select {
+			case <-cancelled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("notification handler's context was not cancelled after the peer went away")
+			}
+			waited := make(chan error, 1)
+			go func() { waited <- wait() }()
+			select {
+			case <-waited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Wait did not return after the peer went away")
+			}
+		})
+	}
+}
