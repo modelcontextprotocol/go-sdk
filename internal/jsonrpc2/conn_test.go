@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fakeReader struct {
@@ -381,5 +382,72 @@ func TestDuplicateInFlightRequestID(t *testing.T) {
 				t.Errorf("Close() = %v", err)
 			}
 		})
+	}
+}
+
+// TestReadErrorCancelsNotification verifies that when the reader stops, a
+// notification handler that is still running has its context cancelled with
+// the read error, as a call handler's is, so that the connection can become
+// idle and Wait returns. A notification read before the reader stopped is
+// still delivered.
+func TestReadErrorCancelsNotification(t *testing.T) {
+	in := &chanReader{msgs: make(chan Message, 1)}
+	started := make(chan struct{})
+	cause := make(chan error, 1)
+	delivered := make(chan struct{})
+	conn := NewConnection(context.Background(), ConnectionConfig{
+		Reader: in,
+		Writer: fakeWriter{out: make(chan Message, 1)},
+		Closer: in,
+		Bind: func(*Connection) Handler {
+			return HandlerFunc(func(ctx context.Context, req *Request) (any, error) {
+				if req.Method == "queued" {
+					close(delivered)
+					return nil, nil
+				}
+				close(started)
+				<-ctx.Done()
+				cause <- context.Cause(ctx)
+				return nil, nil
+			})
+		},
+	})
+
+	notify, err := NewNotification("park", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, err := NewNotification("queued", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.msgs <- notify
+	<-started
+	in.msgs <- queued
+	in.Close() // the peer goes away
+
+	select {
+	case err := <-cause:
+		if !errors.Is(err, io.EOF) {
+			t.Errorf("notification handler's context cancelled with %v, want io.EOF", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("notification handler's context was not cancelled after the reader stopped")
+	}
+
+	waited := make(chan error, 1)
+	go func() { waited <- conn.Wait() }()
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Errorf("Wait() = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return after the reader stopped")
+	}
+	select {
+	case <-delivered:
+	default:
+		t.Error("notification read before the reader stopped was not delivered")
 	}
 }
