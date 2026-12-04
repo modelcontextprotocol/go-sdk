@@ -10,6 +10,7 @@ import (
 	"maps"
 
 	internaljson "github.com/modelcontextprotocol/go-sdk/internal/json"
+	"github.com/modelcontextprotocol/go-sdk/internal/jsonrpc2"
 	"github.com/modelcontextprotocol/go-sdk/internal/mcpgodebug"
 )
 
@@ -832,6 +833,9 @@ func (x *CreateMessageWithToolsParams) SetProgressToken(t any) { setProgressToke
 func (p *CreateMessageWithToolsParams) toBase() (*CreateMessageParams, error) {
 	var msgs []*SamplingMessage
 	for _, m := range p.Messages {
+		if m == nil {
+			return nil, fmt.Errorf("%w: null message in sampling request", jsonrpc2.ErrInvalidParams)
+		}
 		if len(m.Content) > 1 {
 			return nil, fmt.Errorf("message has %d content blocks; use CreateMessageWithToolsHandler to support multiple content", len(m.Content))
 		}
