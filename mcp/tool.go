@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -132,7 +133,7 @@ func applySchema(data json.RawMessage, resolved *jsonschema.Resolved, forOutput 
 		appliedDefaults = true
 	}
 
-	instance, err := validationInstance(unmarshaled)
+	instance, err := validationInstance(unmarshaled, !forOutput)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +156,11 @@ func applySchema(data json.RawMessage, resolved *jsonschema.Resolved, forOutput 
 // jsonschema can validate. jsonschema treats a json.Number as a string, so each
 // one is replaced by an int64 or uint64 if it is an integer in range, keeping
 // validation exact, and by a float64 otherwise.
-func validationInstance(v any) (any, error) {
+//
+// When normalizeInts is true, whole-number json.Number values in v (such as
+// 3.0 or 1e2) are rewritten in place to int64 so Go's JSON decoder can
+// unmarshal them into integer struct fields.
+func validationInstance(v any, normalizeInts bool) (any, error) {
 	switch v := v.(type) {
 	case json.Number:
 		if i, err := v.Int64(); err == nil {
@@ -168,13 +173,21 @@ func validationInstance(v any) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("number %s cannot be represented as a float64", v)
 		}
+		if math.Trunc(f) == f && f > -(1<<53) && f < (1<<53) {
+			return int64(f), nil
+		}
 		return f, nil
 	case map[string]any:
 		m := make(map[string]any, len(v))
 		for k, e := range v {
-			c, err := validationInstance(e)
+			c, err := validationInstance(e, normalizeInts)
 			if err != nil {
 				return nil, err
+			}
+			if normalizeInts {
+				if _, ok := c.(int64); ok {
+					v[k] = c
+				}
 			}
 			m[k] = c
 		}
@@ -182,9 +195,14 @@ func validationInstance(v any) (any, error) {
 	case []any:
 		s := make([]any, len(v))
 		for i, e := range v {
-			c, err := validationInstance(e)
+			c, err := validationInstance(e, normalizeInts)
 			if err != nil {
 				return nil, err
+			}
+			if normalizeInts {
+				if _, ok := c.(int64); ok {
+					v[i] = c
+				}
 			}
 			s[i] = c
 		}
