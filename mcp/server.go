@@ -1833,13 +1833,7 @@ type ServerSession struct {
 	// via jsonrpc2.Connection.Cancel to avoid deadlocking on the jsonrpc2
 	// drain. See modelcontextprotocol/go-sdk#1160.
 	listenIDs []jsonrpc.ID
-	// closing is set by Close, in the same critical section that snapshots
-	// and clears listenIDs. handle checks it under the same mutex before
-	// registering a late subscriptions/listen, so a listen that arrives
-	// after Close has snapshotted listenIDs fails early instead of parking
-	// forever on ctx.Done while conn.Close waits for the in-flight drain.
-	// See modelcontextprotocol/go-sdk#1568.
-	closing bool
+	closing   bool
 }
 
 func (ss *ServerSession) updateState(mut func(*ServerSessionState)) {
@@ -2345,12 +2339,8 @@ func (ss *ServerSession) handle(ctx context.Context, req *jsonrpc.Request) (any,
 	if req.Method == methodSubscriptionsListen {
 		ss.mu.Lock()
 		if ss.closing {
-			// Fail a listen that arrives after Close has started, instead
-			// of registering it: it would never be cancelled, and its
-			// handler would park on ctx.Done while conn.Close waits for
-			// the in-flight drain. See modelcontextprotocol/go-sdk#1568.
 			ss.mu.Unlock()
-			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "session is closing"}
+			return nil, jsonrpc2.ErrConnClosing
 		}
 		ss.listenIDs = append(ss.listenIDs, req.ID)
 		ss.mu.Unlock()
@@ -2506,10 +2496,6 @@ func (ss *ServerSession) Close() error {
 	// on ctx.Done and would deadlock conn.Close (which waits for in-flight
 	// requests to drain).
 	ss.mu.Lock()
-	// Set closing in the same critical section that snapshots listenIDs,
-	// so handle either registers the listen before this snapshot (and it
-	// gets cancelled below) or sees closing and fails it early.
-	// See modelcontextprotocol/go-sdk#1568.
 	ss.closing = true
 	ids := ss.listenIDs
 	ss.listenIDs = nil
