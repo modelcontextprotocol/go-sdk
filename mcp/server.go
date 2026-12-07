@@ -1833,6 +1833,7 @@ type ServerSession struct {
 	// via jsonrpc2.Connection.Cancel to avoid deadlocking on the jsonrpc2
 	// drain. See modelcontextprotocol/go-sdk#1160.
 	listenIDs []jsonrpc.ID
+	closing   bool
 }
 
 func (ss *ServerSession) updateState(mut func(*ServerSessionState)) {
@@ -2337,6 +2338,10 @@ func (ss *ServerSession) handle(ctx context.Context, req *jsonrpc.Request) (any,
 	// avoid deadlocking on the jsonrpc2 drain.
 	if req.Method == methodSubscriptionsListen {
 		ss.mu.Lock()
+		if ss.closing {
+			ss.mu.Unlock()
+			return nil, jsonrpc2.ErrConnClosing
+		}
 		ss.listenIDs = append(ss.listenIDs, req.ID)
 		ss.mu.Unlock()
 		// The listen completes when the handler returns (peer cancellation,
@@ -2491,6 +2496,7 @@ func (ss *ServerSession) Close() error {
 	// on ctx.Done and would deadlock conn.Close (which waits for in-flight
 	// requests to drain).
 	ss.mu.Lock()
+	ss.closing = true
 	ids := ss.listenIDs
 	ss.listenIDs = nil
 	ss.mu.Unlock()
