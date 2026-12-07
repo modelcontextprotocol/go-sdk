@@ -34,7 +34,7 @@ jobs:
         uses: dominikh/staticcheck-action@9716614d4101e79b4340dd97b10e54d68234e431 # v1.4.1
         with:
           install-go: false
-          version: "v0.6.1"
+          version: "v0.8.2"
 
   test:
     runs-on: ubuntu-latest
