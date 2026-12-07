@@ -4766,6 +4766,45 @@ func listenIDsCount(ss *ServerSession) int {
 	return len(ss.listenIDs)
 }
 
+// TestServerCloseRacesListen is the regression test for
+// modelcontextprotocol/go-sdk#1568: Close must return even when a
+// subscriptions/listen arrives while it is snapshotting listenIDs. The
+// sweep over the sleep duration varies the arrival time of the client's
+// background listen relative to Close.
+func TestServerCloseRacesListen(t *testing.T) {
+	ctx := context.Background()
+	for i := 0; i < 2000; i++ {
+		srv := NewServer(&Implementation{Name: "s", Version: "0"}, nil)
+		srv.AddTool(&Tool{Name: "t", InputSchema: map[string]any{"type": "object"}},
+			func(context.Context, *CallToolRequest) (*CallToolResult, error) {
+				return &CallToolResult{}, nil
+			})
+		ct, st := NewInMemoryTransports()
+		ss, err := srv.Connect(ctx, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A ToolListChangedHandler makes Connect open a subscriptions/listen in the background.
+		c := NewClient(&Implementation{Name: "c", Version: "0"}, &ClientOptions{
+			ToolListChangedHandler: func(context.Context, *ToolListChangedRequest) {},
+		})
+		cs, err := c.Connect(ctx, ct, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Duration(i%400) * time.Microsecond) // sweep the window
+
+		done := make(chan struct{})
+		go func() { _ = ss.Close(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iteration %d: ServerSession.Close did not return", i)
+		}
+		_ = cs.Close()
+	}
+}
+
 // A completed listen stream must not leave a stale entry in the session.
 func TestListenPrunedAfterSingleCompletion(t *testing.T) {
 	cs, ss, cleanup := basicClientServerConnection(t, nil, nil, func(s *Server) {
