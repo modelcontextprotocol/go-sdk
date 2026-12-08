@@ -56,19 +56,40 @@ func checkRedirectWithinOrigin(req *http.Request, via []*http.Request) error {
 	if len(via) == 0 {
 		return nil
 	}
-	if prev := via[len(via)-1].URL; !withinOrigin(prev, req.URL) {
+	prev := via[len(via)-1].URL
+	if !withinOrigin(prev, req.URL) {
 		return fmt.Errorf("redirect not followed: target is outside the origin %s://%s of the request", prev.Scheme, prev.Host)
 	}
 	if req.Method != via[0].Method {
 		return fmt.Errorf("redirect not followed: it changes the method from %s to %s", via[0].Method, req.Method)
 	}
-	if req.URL.User != nil && req.URL.User.String() != via[len(via)-1].URL.User.String() {
+	if addsOrChangesUserinfo(prev, req.URL) {
 		return fmt.Errorf("redirect not followed: target adds or changes userinfo")
 	}
 	return nil
 }
 
+// CheckWithinOrigin reports an error if to is outside the origin of from (an
+// upgrade from http to https on the same host with default ports is allowed)
+// or if to adds or changes userinfo.
+func CheckWithinOrigin(from, to *url.URL) error {
+	if !withinOrigin(from, to) {
+		return fmt.Errorf("target is outside the origin %s://%s", from.Scheme, from.Host)
+	}
+	if addsOrChangesUserinfo(from, to) {
+		return fmt.Errorf("target adds or changes userinfo")
+	}
+	return nil
+}
+
+func addsOrChangesUserinfo(from, to *url.URL) bool {
+	return to.User != nil && (from.User == nil || to.User.String() != from.User.String())
+}
+
 func withinOrigin(from, to *url.URL) bool {
+	if from.Opaque != "" || to.Opaque != "" || from.Hostname() == "" {
+		return false
+	}
 	if !strings.EqualFold(from.Hostname(), to.Hostname()) {
 		return false
 	}

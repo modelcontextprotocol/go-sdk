@@ -22,6 +22,13 @@
 
 Options listed below were added and will be removed in the 1.12.0 version of the SDK.
 
+- `allowcrossoriginsseendpoint` added. If set to `1`, `SSEClientTransport`
+  accepts a message URL from the server's initial `endpoint` event regardless of
+  its origin, restoring the previous behavior. The default behavior was changed
+  to require the resolved `endpoint` URL to stay within the origin of the SSE
+  connection (an upgrade from `http` to `https` on the same host with default
+  ports is allowed) and not add or change userinfo.
+
 - `plaintextversionrejection` added. If set to `1`, a stateless
   `StreamableHTTPHandler` whose server supports `2026-07-28` or later responds
   with a plain-text `http.Error` 400 body when a request's

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -643,5 +644,202 @@ func TestSSEClientTransportCrossOriginRedirect(t *testing.T) {
 	}
 	if n := targetHits.Load(); n != 0 {
 		t.Errorf("redirect target got %d requests, want 0", n)
+	}
+}
+
+func TestSSEClientTransportEndpointOrigin(t *testing.T) {
+	ctx := context.Background()
+
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer target.Close()
+	targetURL, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newEndpointServer := func(t *testing.T, tls bool, endpointFor func(serverURL string) string) *httptest.Server {
+		t.Helper()
+		var srv *httptest.Server
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", endpointFor(srv.URL))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		})
+		if tls {
+			srv = httptest.NewTLSServer(h)
+		} else {
+			srv = httptest.NewServer(h)
+		}
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	tests := []struct {
+		name        string
+		tls         bool
+		endpointFor func(serverURL string) string
+		wantErr     string
+	}{
+		{
+			name:        "absolute cross-origin",
+			endpointFor: func(string) string { return target.URL + "/messages" },
+			wantErr:     "outside the origin",
+		},
+		{
+			name:        "scheme-relative cross-origin",
+			endpointFor: func(string) string { return "//" + targetURL.Host + "/messages" },
+			wantErr:     "outside the origin",
+		},
+		{
+			name: "added userinfo",
+			endpointFor: func(serverURL string) string {
+				u, _ := url.Parse(serverURL)
+				return "http://evil@" + u.Host + "/messages"
+			},
+			wantErr: "userinfo",
+		},
+		{
+			name: "scheme downgrade",
+			tls:  true,
+			endpointFor: func(serverURL string) string {
+				u, _ := url.Parse(serverURL)
+				return "http://" + u.Host + "/messages"
+			},
+			wantErr: "outside the origin",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			targetHits.Store(0)
+			srv := newEndpointServer(t, tt.tls, tt.endpointFor)
+			transport := &SSEClientTransport{
+				Endpoint:   srv.URL,
+				HTTPClient: srv.Client(),
+			}
+			conn, err := transport.Connect(ctx)
+			if conn != nil {
+				conn.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Connect() error = %v, want error containing %q", err, tt.wantErr)
+			}
+			if n := targetHits.Load(); n != 0 {
+				t.Errorf("cross-origin target got %d requests, want 0", n)
+			}
+		})
+	}
+
+	t.Run("same-origin absolute endpoint", func(t *testing.T) {
+		server := NewServer(testImpl, nil)
+		sseHandler := NewSSEHandler(func(*http.Request) *Server { return server }, nil)
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				// Wrap ResponseWriter to rewrite the relative endpoint to an absolute same-origin URL.
+				sseHandler.ServeHTTP(&endpointRewriteWriter{ResponseWriter: w, base: srv.URL}, r)
+				return
+			}
+			sseHandler.ServeHTTP(w, r)
+		}))
+		defer srv.Close()
+
+		session, err := NewClient(testImpl, nil).Connect(ctx, &SSEClientTransport{Endpoint: srv.URL}, nil)
+		if err != nil {
+			t.Fatalf("Connect() failed for same-origin absolute endpoint: %v", err)
+		}
+		defer session.Close()
+		if err := session.Ping(ctx, nil); err != nil {
+			t.Errorf("Ping() failed: %v", err)
+		}
+	})
+
+	t.Run("relative endpoint resolved against final GET URL", func(t *testing.T) {
+		var postPath atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/start":
+				http.Redirect(w, r, "/nested/sse", http.StatusTemporaryRedirect)
+			case r.Method == http.MethodGet && r.URL.Path == "/nested/sse":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprintf(w, "event: endpoint\ndata: messages\n\n")
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				<-r.Context().Done()
+			case r.Method == http.MethodPost:
+				postPath.Store(r.URL.Path)
+				w.WriteHeader(http.StatusAccepted)
+			default:
+				http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		conn, err := (&SSEClientTransport{Endpoint: srv.URL + "/start"}).Connect(ctx)
+		if err != nil {
+			t.Fatalf("Connect() failed: %v", err)
+		}
+		defer conn.Close()
+		if err := conn.Write(ctx, &jsonrpc.Request{Method: "ping"}); err != nil {
+			t.Fatalf("Write() failed: %v", err)
+		}
+		if got, want := postPath.Load(), "/nested/messages"; got != want {
+			t.Errorf("POST path = %v, want %q", got, want)
+		}
+	})
+
+	t.Run("allowcrossoriginsseendpoint opt-out", func(t *testing.T) {
+		old := allowcrossoriginsseendpoint
+		allowcrossoriginsseendpoint = "1"
+		t.Cleanup(func() { allowcrossoriginsseendpoint = old })
+
+		targetHits.Store(0)
+		srv := newEndpointServer(t, false, func(string) string { return target.URL + "/messages" })
+		conn, err := (&SSEClientTransport{Endpoint: srv.URL}).Connect(ctx)
+		if err != nil {
+			t.Fatalf("Connect() with allowcrossoriginsseendpoint=1 failed: %v", err)
+		}
+		defer conn.Close()
+		if err := conn.Write(ctx, &jsonrpc.Request{Method: "ping"}); err != nil {
+			t.Fatalf("Write() failed: %v", err)
+		}
+		if n := targetHits.Load(); n != 1 {
+			t.Errorf("target got %d requests, want 1", n)
+		}
+	})
+}
+
+type endpointRewriteWriter struct {
+	http.ResponseWriter
+	base    string
+	rewrote bool
+}
+
+func (w *endpointRewriteWriter) Write(p []byte) (int, error) {
+	if !w.rewrote && bytes.Contains(p, []byte("event: endpoint\ndata: ")) {
+		w.rewrote = true
+		replaced := bytes.Replace(p, []byte("event: endpoint\ndata: "), []byte("event: endpoint\ndata: "+w.base), 1)
+		_, err := w.ResponseWriter.Write(replaced)
+		if err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *endpointRewriteWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
 }

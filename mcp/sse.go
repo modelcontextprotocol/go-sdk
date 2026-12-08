@@ -18,6 +18,7 @@ import (
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/internal/jsonrpc2"
+	"github.com/modelcontextprotocol/go-sdk/internal/mcpgodebug"
 	"github.com/modelcontextprotocol/go-sdk/internal/util"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
@@ -401,6 +402,14 @@ func (s *sseServerConn) Close() error {
 	return nil
 }
 
+// allowcrossoriginsseendpoint is a compatibility parameter that restores the
+// previous behavior of accepting SSE endpoint events targeting another origin.
+// See the documentation for the mcpgodebug package for instructions how to enable it.
+// The option will be removed in the 1.12.0 version of the SDK.
+//
+// Mutable for testing.
+var allowcrossoriginsseendpoint = mcpgodebug.Value("allowcrossoriginsseendpoint")
+
 // An SSEClientTransport is a [Transport] that can communicate with an MCP
 // endpoint serving the SSE transport defined by the 2024-11-05 version of the
 // spec.
@@ -408,6 +417,10 @@ func (s *sseServerConn) Close() error {
 // https://modelcontextprotocol.io/specification/2024-11-05/basic/transports
 type SSEClientTransport struct {
 	// Endpoint is the SSE endpoint to connect to.
+	//
+	// The message endpoint returned by the server's initial "endpoint" event
+	// must stay within the origin of the SSE connection (an upgrade from http
+	// to https on the same host with default ports is allowed).
 	Endpoint string
 
 	// HTTPClient is the client to use for making HTTP requests. If nil,
@@ -465,6 +478,11 @@ func (c *SSEClientTransport) Connect(ctx context.Context) (Connection, error) {
 		maxEventSize = DefaultMaxEventSize
 	}
 
+	baseURL := parsedURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		baseURL = resp.Request.URL
+	}
+
 	// Reuse the scanner so events buffered after the endpoint are not lost.
 	events := scanEventsLimited(resp.Body, maxEventSize)
 	msgEndpoint, err := func() (*url.URL, error) {
@@ -473,17 +491,26 @@ func (c *SSEClientTransport) Connect(ctx context.Context) (Connection, error) {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("missing endpoint: %v", err)
 		}
 		if evt.Name != "endpoint" {
-			return nil, fmt.Errorf("first event is %q, want %q", evt.Name, "endpoint")
+			return nil, fmt.Errorf("missing endpoint: first event is %q, want %q", evt.Name, "endpoint")
 		}
 		raw := string(evt.Data)
-		return parsedURL.Parse(raw)
+		u, err := baseURL.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid endpoint: %v", err)
+		}
+		if allowcrossoriginsseendpoint != "1" {
+			if err := util.CheckWithinOrigin(baseURL, u); err != nil {
+				return nil, fmt.Errorf("endpoint not accepted: %w", err)
+			}
+		}
+		return u, nil
 	}()
 	if err != nil {
 		resp.Body.Close()
-		return nil, fmt.Errorf("missing endpoint: %v", err)
+		return nil, err
 	}
 
 	// From here on, the stream takes ownership of resp.Body.

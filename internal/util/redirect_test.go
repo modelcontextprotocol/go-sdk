@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -56,6 +57,54 @@ func TestCheckRedirectWithinOrigin(t *testing.T) {
 			err := checkRedirectWithinOrigin(tt.req, tt.via)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("checkRedirectWithinOrigin(%s %s) = %v, want error: %t", tt.req.Method, tt.req.URL, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckWithinOrigin(t *testing.T) {
+	mustParse := func(raw string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+
+	tests := []struct {
+		name    string
+		from    string
+		to      string
+		wantErr string
+	}{
+		{"same origin", "https://example.com/sse", "https://example.com/msg", ""},
+		{"host case", "https://example.com/sse", "https://EXAMPLE.COM/msg", ""},
+		{"explicit default port", "https://example.com:443/sse", "https://example.com/msg", ""},
+		{"upgrade to https", "http://example.com/sse", "https://example.com/msg", ""},
+		{"other host", "https://example.com/sse", "https://evil.example/msg", "outside the origin"},
+		{"subdomain", "https://example.com/sse", "https://sub.example.com/msg", "outside the origin"},
+		{"other port", "https://example.com/sse", "https://example.com:8443/msg", "outside the origin"},
+		{"downgrade to http", "https://example.com/sse", "http://example.com/msg", "outside the origin"},
+		{"upgrade non-default port", "http://example.com:8080/sse", "https://example.com/msg", "outside the origin"},
+		{"opaque url", "https://example.com/sse", "https:opaque", "outside the origin"},
+		{"added userinfo", "https://example.com/sse", "https://user:pass@example.com/msg", "userinfo"},
+		{"added empty userinfo", "https://example.com/sse", "https://@example.com/msg", "userinfo"},
+		{"changed userinfo", "https://a:b@example.com/sse", "https://c:d@example.com/msg", "userinfo"},
+		{"same userinfo", "https://a:b@example.com/sse", "https://a:b@example.com/msg", ""},
+		{"dropped userinfo", "https://a:b@example.com/sse", "https://example.com/msg", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := CheckWithinOrigin(mustParse(tt.from), mustParse(tt.to))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("CheckWithinOrigin(%s, %s) = %v, want nil", tt.from, tt.to, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("CheckWithinOrigin(%s, %s) = %v, want error containing %q", tt.from, tt.to, err, tt.wantErr)
 			}
 		})
 	}
