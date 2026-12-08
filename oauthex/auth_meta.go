@@ -167,12 +167,11 @@ func GetAuthServerMeta(ctx context.Context, metadataURL, issuer string, c *http.
 	return asm, nil
 }
 
-// validateAuthServerMetaURLs validates all URL fields in AuthServerMeta
-// to ensure they don't use dangerous schemes that could enable XSS attacks.
-// It also validates that URLs likely to be called by the client use
-// HTTPS or are loopback addresses.
+// validateAuthServerMetaURLs validates all URL fields in AuthServerMeta.
+// OAuth endpoint URLs must use HTTPS (or HTTP on a loopback host), and
+// documentation and policy URLs must use HTTP or HTTPS.
 func validateAuthServerMetaURLs(asm *AuthServerMeta) error {
-	urls := []struct {
+	endpointURLs := []struct {
 		name  string
 		value string
 	}{
@@ -180,31 +179,27 @@ func validateAuthServerMetaURLs(asm *AuthServerMeta) error {
 		{"token_endpoint", asm.TokenEndpoint},
 		{"jwks_uri", asm.JWKSURI},
 		{"registration_endpoint", asm.RegistrationEndpoint},
-		{"service_documentation", asm.ServiceDocumentation},
-		{"op_policy_uri", asm.OpPolicyURI},
-		{"op_tos_uri", asm.OpTOSURI},
 		{"revocation_endpoint", asm.RevocationEndpoint},
 		{"introspection_endpoint", asm.IntrospectionEndpoint},
 	}
 
-	for _, u := range urls {
-		if err := checkURLScheme(u.value); err != nil {
+	for _, u := range endpointURLs {
+		if err := checkHTTPSOrLoopback(u.value); err != nil {
 			return fmt.Errorf("%s: %w", u.name, err)
 		}
 	}
 
-	urls = []struct {
+	docURLs := []struct {
 		name  string
 		value string
 	}{
-		{"authorization_endpoint", asm.AuthorizationEndpoint},
-		{"token_endpoint", asm.TokenEndpoint},
-		{"registration_endpoint", asm.RegistrationEndpoint},
-		{"introspection_endpoint", asm.IntrospectionEndpoint},
+		{"service_documentation", asm.ServiceDocumentation},
+		{"op_policy_uri", asm.OpPolicyURI},
+		{"op_tos_uri", asm.OpTOSURI},
 	}
 
-	for _, u := range urls {
-		if err := checkHTTPSOrLoopback(u.value); err != nil {
+	for _, u := range docURLs {
+		if err := checkHTTPOrHTTPS(u.value); err != nil {
 			return fmt.Errorf("%s: %w", u.name, err)
 		}
 	}
