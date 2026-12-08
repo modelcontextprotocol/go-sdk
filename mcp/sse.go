@@ -45,6 +45,8 @@ import (
 // SSEHandler is an http.Handler that serves SSE-based MCP sessions as defined by
 // the [2024-11-05 version] of the MCP spec.
 //
+// Deprecated: Use [StreamableHTTPHandler] instead.
+//
 // [2024-11-05 version]: https://modelcontextprotocol.io/specification/2024-11-05/basic/transports
 type SSEHandler struct {
 	getServer    func(request *http.Request) *Server
@@ -56,6 +58,8 @@ type SSEHandler struct {
 }
 
 // SSEOptions specifies options for an [SSEHandler].
+//
+// Deprecated: Use [StreamableHTTPOptions] instead.
 type SSEOptions struct {
 	// DisableLocalhostProtection disables automatic DNS rebinding protection.
 	// By default, requests arriving via a localhost address (127.0.0.1, [::1])
@@ -87,6 +91,8 @@ type SSEOptions struct {
 // The getServer function may return a distinct [Server] for each new
 // request, or reuse an existing server. If it returns nil, the handler
 // will return a 400 Bad Request.
+//
+// Deprecated: Use [NewStreamableHTTPHandler] instead.
 func NewSSEHandler(getServer func(request *http.Request) *Server, opts *SSEOptions) *SSEHandler {
 	s := &SSEHandler{
 		getServer: getServer,
@@ -121,6 +127,8 @@ func NewSSEHandler(getServer func(request *http.Request) *Server, opts *SSEOptio
 //
 // Most callers should instead use an [SSEHandler], which transparently handles
 // the delegation to SSEServerTransports.
+//
+// Deprecated: Use [StreamableHTTPHandler] or [StreamableServerTransport] instead.
 type SSEServerTransport struct {
 	// Endpoint is the endpoint for this session, where the client can POST
 	// messages.
@@ -404,6 +412,9 @@ func (s *sseServerConn) Close() error {
 // An SSEClientTransport is a [Transport] that can communicate with an MCP
 // endpoint serving the SSE transport defined by the 2024-11-05 version of the
 // spec.
+//
+// Deprecated: SSEClientTransport is deprecated. Prefer to use
+// [StreamableClientTransport] where possible instead.
 //
 // https://modelcontextprotocol.io/specification/2024-11-05/basic/transports
 type SSEClientTransport struct {
