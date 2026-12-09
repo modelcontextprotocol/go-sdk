@@ -439,8 +439,40 @@ func TestHandlerServesHeadWithETag(t *testing.T) {
 	if got := res.Header.Get("ETag"); got == "" {
 		t.Fatal("ETag is empty")
 	}
+	assertDiscoveryHeaders(t, res.Header)
 	if body := w.Body.String(); body != "" {
 		t.Fatalf("body = %q, want empty", body)
+	}
+}
+
+func TestHandlerHandlesCORSPreflight(t *testing.T) {
+	card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
+	if err != nil {
+		t.Fatalf("BuildServerCard() error = %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodOptions, "/server-card", nil)
+	r.Header.Set("Origin", "https://client.example")
+	r.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	r.Header.Set("Access-Control-Request-Headers", "content-type, if-none-match")
+	w := httptest.NewRecorder()
+	Handler(card).ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
+	}
+	for key, want := range map[string]string{
+		"Access-Control-Allow-Origin":  "*",
+		"Access-Control-Allow-Methods": http.MethodGet,
+		"Access-Control-Allow-Headers": "Content-Type, If-None-Match",
+		"Allow":                        "GET, HEAD, OPTIONS",
+		"ETag":                         "",
+	} {
+		if got := w.Header().Get(key); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+	if body := w.Body.String(); body != "" {
+		t.Errorf("body = %q, want empty", body)
 	}
 }
 
@@ -479,6 +511,11 @@ func TestHandlerDoesNotCacheErrors(t *testing.T) {
 			}
 			if got := w.Header().Get("Cache-Control"); got != "no-store" {
 				t.Fatalf("Cache-Control = %q, want %q", got, "no-store")
+			}
+			if w.Code == http.StatusMethodNotAllowed {
+				if got := w.Header().Get("Allow"); got != "GET, HEAD, OPTIONS" {
+					t.Errorf("Allow = %q, want %q", got, "GET, HEAD, OPTIONS")
+				}
 			}
 		})
 	}
@@ -520,10 +557,11 @@ func serveServerCard(t *testing.T, handler http.Handler, ifNoneMatch string) (in
 func assertDiscoveryHeaders(t *testing.T, h http.Header) {
 	t.Helper()
 	for key, want := range map[string]string{
-		"Access-Control-Allow-Origin":  "*",
-		"Access-Control-Allow-Methods": http.MethodGet,
-		"Access-Control-Allow-Headers": "Content-Type",
-		"Cache-Control":                "public, max-age=3600",
+		"Access-Control-Allow-Origin":   "*",
+		"Access-Control-Allow-Methods":  http.MethodGet,
+		"Access-Control-Allow-Headers":  "Content-Type, If-None-Match",
+		"Access-Control-Expose-Headers": "ETag",
+		"Cache-Control":                 "public, max-age=3600",
 	} {
 		if got := h.Get(key); got != want {
 			t.Errorf("%s = %q, want %q", key, got, want)

@@ -136,14 +136,16 @@ Calling `Mount` with an empty path uses `servercard.DefaultPath`
 The handler:
 
 - accepts `GET` and `HEAD`;
+- answers `OPTIONS` preflight requests with `204 No Content`, allowing `GET`
+  with `Content-Type` and `If-None-Match` headers;
 - returns `application/mcp-server-card+json`;
 - enables cross-origin reads with `Access-Control-Allow-Origin: *`;
 - sends `Cache-Control: public, max-age=3600`;
-- sends a strong content-derived `ETag`; and
+- sends a strong content-derived `ETag` and exposes it to browser clients; and
 - returns `304 Not Modified` when `If-None-Match` matches.
 
-ETag handling is additional Go handler behavior. The current extension does
-not require `ETag` or `If-None-Match`.
+The current extension recommends `ETag` and `If-None-Match` support and requires
+the CORS headers needed for browser clients to use them.
 
 ## Host static JSON
 
