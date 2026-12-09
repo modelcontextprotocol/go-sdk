@@ -206,3 +206,20 @@ func TestAddToolWithSharedCache(t *testing.T) {
 		t.Error("expected schema to be cached by type after multiple AddTool calls")
 	}
 }
+
+func TestAddToolAnyInputDoesNotGrowCache(t *testing.T) {
+	cache := NewSchemaCache()
+	handler := func(context.Context, *CallToolRequest, any) (*CallToolResult, any, error) {
+		return nil, nil, nil
+	}
+	// Simulate stateless server pattern: new server per request, shared cache.
+	for range 10 {
+		s := NewServer(&Implementation{Name: "test", Version: "1.0"}, &ServerOptions{SchemaCache: cache})
+		AddTool(s, &Tool{Name: "ping"}, handler)
+	}
+	n := 0
+	cache.bySchema.Range(func(any, any) bool { n++; return true })
+	if n != 0 {
+		t.Errorf("got %d cache entries for an any-input tool, want 0", n)
+	}
+}
