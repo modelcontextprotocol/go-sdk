@@ -388,12 +388,16 @@ func toolForErr[In, Out any](t *Tool, h ToolHandlerFor[In, Out], cache *SchemaCa
 	tt := *t
 
 	// Special handling for an "any" input: treat as an empty object.
+	inputCache := cache
 	if reflect.TypeFor[In]() == reflect.TypeFor[any]() && t.InputSchema == nil {
 		tt.InputSchema = &jsonschema.Schema{Type: "object"}
+		// This schema is a new pointer on every call, so caching it by
+		// pointer would add a cache entry per AddTool call that is never hit.
+		inputCache = nil
 	}
 
 	var inputResolved *jsonschema.Resolved
-	if _, err := setSchema[In](&tt.InputSchema, &inputResolved, cache); err != nil {
+	if _, err := setSchema[In](&tt.InputSchema, &inputResolved, inputCache); err != nil {
 		return nil, nil, fmt.Errorf("input schema: %w", err)
 	}
 
