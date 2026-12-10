@@ -539,11 +539,21 @@ func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) 
 		return nil
 	}
 
+	// Read "arguments" as a raw value, the way dispatch does (see
+	// CallToolParamsRaw), so that a repeated "arguments" member counts once,
+	// with its last value. Decoding straight into a map would merge the
+	// repeated members and validate arguments that the tool never receives.
 	var raw struct {
-		Arguments map[string]json.RawMessage `json:"arguments"`
+		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := internaljson.Unmarshal(msg.Params, &raw); err != nil {
 		return nil
+	}
+	var arguments map[string]json.RawMessage
+	if len(raw.Arguments) > 0 {
+		if err := internaljson.Unmarshal(raw.Arguments, &arguments); err != nil {
+			return nil
+		}
 	}
 
 	for _, b := range paramHeaders {
@@ -554,7 +564,7 @@ func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) 
 		if err != nil {
 			return err
 		}
-		argRaw, argExists := lookupArgument(raw.Arguments, b.Path)
+		argRaw, argExists := lookupArgument(arguments, b.Path)
 
 		if !argExists || string(argRaw) == "null" {
 			if headerPresent {

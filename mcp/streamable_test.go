@@ -2342,6 +2342,178 @@ func TestStreamableParamHeaderWithPointerField(t *testing.T) {
 	}
 }
 
+// TestStreamableParamHeaderRepeatedArguments verifies, through the full
+// Streamable HTTP handler, that Mcp-Param-* validation and tool dispatch agree
+// on which "arguments" member of a tools/call request counts when the member is
+// repeated: the last one, which is the one dispatch reads (CallToolParamsRaw
+// keeps the last member of a repeated "arguments" key). A request
+// whose header only matches an earlier, discarded member must be rejected
+// before the tool runs, and a request whose last member matches must run the
+// tool with that member's value.
+func TestStreamableParamHeaderRepeatedArguments(t *testing.T) {
+	type input struct {
+		Region string `json:"region,omitempty"`
+	}
+	schema, err := jsonschema.For[input](nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema.Properties["region"].Extra = map[string]any{"x-mcp-header": "Region"}
+
+	// The handler records every invocation and the value it received.
+	var mu sync.Mutex
+	var got []string
+	server := NewServer(&Implementation{Name: "testServer", Version: "v1.0.0"}, nil)
+	AddTool(server, &Tool{Name: "deploy", InputSchema: schema},
+		func(ctx context.Context, req *CallToolRequest, in input) (*CallToolResult, any, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, in.Region)
+			return &CallToolResult{}, nil, nil
+		})
+
+	handler := NewStreamableHTTPHandler(func(req *http.Request) *Server { return server }, &StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
+	defer handler.closeAll()
+	httpServer := httptest.NewServer(mustNotPanic(t, handler))
+	defer httpServer.Close()
+
+	meta, err := json.Marshal(Meta{
+		MetaKeyProtocolVersion:    minVersionForStandardHeaders,
+		MetaKeyClientInfo:         map[string]any{"name": "testClient", "version": "v1.0.0"},
+		MetaKeyClientCapabilities: map[string]any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// post sends a tools/call whose params carry the given raw members after the
+	// tool name, with Mcp-Param-Region set to header, and reports the HTTP
+	// status, the JSON-RPC error code (0 if none), and the values the tool
+	// handler received because of this request.
+	nextID := 0
+	post := func(t *testing.T, header, members string) (status int, code int64, calls []string) {
+		t.Helper()
+		nextID++
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"_meta":%s,"name":"deploy"%s}}`, nextID, meta, members)
+		httpReq, err := http.NewRequest(http.MethodPost, httpServer.URL, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "application/json, text/event-stream")
+		httpReq.Header.Set(protocolVersionHeader, minVersionForStandardHeaders)
+		httpReq.Header.Set(methodHeader, "tools/call")
+		httpReq.Header.Set(nameHeader, "deploy")
+		httpReq.Header.Set(paramHeaderPrefix+"Region", header)
+
+		mu.Lock()
+		before := len(got)
+		mu.Unlock()
+		res, err := http.DefaultClient.Do(httpReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg struct {
+			Error *struct {
+				Code int64 `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			t.Fatalf("unmarshal response: %v\nbody: %s", err, raw)
+		}
+		if msg.Error != nil {
+			code = msg.Error.Code
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return res.StatusCode, code, slices.Clone(got[before:])
+	}
+
+	// The cases run in order against one server. The last case is a control
+	// that must succeed after rejected requests, so a rejection leaves no state
+	// behind.
+	tests := []struct {
+		name       string
+		header     string
+		members    string // raw JSON members appended to params
+		wantReject bool
+		wantRegion string // value the handler must receive when not rejected
+	}{
+		{
+			name:       "single arguments, matching header",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"}`,
+			wantRegion: "us",
+		},
+		{
+			name:       "single arguments, different header",
+			header:     "us",
+			members:    `,"arguments":{"region":"eu"}`,
+			wantReject: true,
+		},
+		{
+			// The case from the issue: the header matches an earlier member
+			// that dispatch discards, and the last member has no region.
+			name:       "repeated arguments, last member omits the parameter",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"},"arguments":{}`,
+			wantReject: true,
+		},
+		{
+			name:       "repeated arguments, last member has another value",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"},"arguments":{"region":"eu"}`,
+			wantReject: true,
+		},
+		{
+			name:       "repeated arguments, last member matches",
+			header:     "us",
+			members:    `,"arguments":{"region":"eu"},"arguments":{"region":"us"}`,
+			wantRegion: "us",
+		},
+		{
+			name:       "repeated arguments after another member, last member omits the parameter",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"},"extra":1,"arguments":{}`,
+			wantReject: true,
+		},
+		{
+			name:       "control after rejected requests",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"}`,
+			wantRegion: "us",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status, code, calls := post(t, tt.header, tt.members)
+			if tt.wantReject {
+				if status != http.StatusBadRequest || code != CodeHeaderMismatch {
+					t.Errorf("status = %d, JSON-RPC error code = %d, want %d and %d", status, code, http.StatusBadRequest, CodeHeaderMismatch)
+				}
+				if len(calls) != 0 {
+					t.Errorf("tool handler ran with region %q despite the header mismatch", calls)
+				}
+				return
+			}
+			if status != http.StatusOK || code != 0 {
+				t.Errorf("status = %d, JSON-RPC error code = %d, want %d and no error", status, code, http.StatusOK)
+			}
+			if diff := cmp.Diff([]string{tt.wantRegion}, calls); diff != "" {
+				t.Errorf("tool handler calls (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestStreamableMcpHeaderVersionGating verifies that header validation
 // is skipped for protocol versions older than minVersionForStandardHeaders.
 func TestStreamableMcpHeaderVersionGating(t *testing.T) {
