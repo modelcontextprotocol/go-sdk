@@ -2373,6 +2373,12 @@ type streamableClientConn struct {
 	mu                sync.Mutex
 	initializedResult *InitializeResult
 	sessionID         string
+
+	// handshakeAuthorized records whether oauthHandler.Authorize has already
+	// succeeded for a handshake method (server/discover or initialize), so a
+	// fallback initialize reuses the credentials acquired for server/discover
+	// without running the authorization flow a second time (#1423).
+	handshakeAuthorized atomic.Bool
 }
 
 var _ clientConnection = (*streamableClientConn)(nil)
@@ -2536,6 +2542,17 @@ func (c *streamableClientConn) Read(ctx context.Context) (jsonrpc.Message, error
 	}
 }
 
+// authorizeError wraps an error returned by [auth.OAuthHandler.Authorize] so
+// that [Client.Connect] can tell a failed authorization apart from a server
+// that doesn't support server/discover (#1423), without altering the error
+// string returned to callers.
+type authorizeError struct {
+	err error
+}
+
+func (e authorizeError) Error() string { return e.err.Error() }
+func (e authorizeError) Unwrap() error { return e.err }
+
 // Write implements the [Connection] interface.
 func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	if err := c.failure(); err != nil {
@@ -2595,7 +2612,9 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 		return err
 	}
 
-	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && c.oauthHandler != nil {
+	isHandshake := requestMethod == methodDiscover || requestMethod == methodInitialize
+	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && c.oauthHandler != nil &&
+		(!isHandshake || !c.handshakeAuthorized.Load()) {
 		if err := c.oauthHandler.Authorize(ctx, req, resp); err != nil {
 			// If the caller's context was cancelled while we were running the
 			// authorization flow, treat the connection as failed so subsequent
@@ -2616,8 +2635,12 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 			// Wrap with ErrRejected so the jsonrpc2 connection doesn't set writeErr
 			// and permanently break the connection.
 			// Wrap the authorization error as well for client inspection.
-			return fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, err)
+			return fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, authorizeError{err})
 		}
+		if isHandshake {
+			c.handshakeAuthorized.Store(true)
+		}
+		_ = resp.Body.Close()
 		// Retry the request after successful authorization.
 		_, resp, err = doRequest()
 		if err != nil {

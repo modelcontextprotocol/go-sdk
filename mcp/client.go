@@ -365,6 +365,15 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 				return cs, nil
 			}
 
+			// A failed authorization says nothing about the server's protocol
+			// version, and the fallback initialize would only run the
+			// authorization flow again (#1423).
+			var authErr authorizeError
+			if errors.As(err, &authErr) {
+				_ = cs.Close()
+				return nil, err
+			}
+
 			// Try to negotiate a mutually supported version if the server
 			// reports an UnsupportedProtocolVersionError with a supported version.
 			var werr *jsonrpc.Error
