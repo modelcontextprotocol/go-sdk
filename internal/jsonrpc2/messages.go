@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 
 	internaljson "github.com/modelcontextprotocol/go-sdk/internal/json"
 )
@@ -157,6 +158,11 @@ func toWireError(err error) *WireError {
 }
 
 func EncodeMessage(msg Message) ([]byte, error) {
+	if resp, ok := msg.(*Response); ok {
+		if data, ok := encodeResult(resp); ok {
+			return data, nil
+		}
+	}
 	wire := wireCombined{VersionTag: wireVersion}
 	msg.marshal(&wire)
 	data, err := jsonMarshal(&wire)
@@ -249,6 +255,17 @@ func marshalToRaw(obj any) (json.RawMessage, error) {
 	if obj == nil {
 		return nil, nil
 	}
+	// A Marshaler's output would otherwise be copied once more into the
+	// encoder's buffer. Use it as is when that copy would not change it.
+	if m, ok := obj.(json.Marshaler); ok {
+		data, err := m.MarshalJSON()
+		if err != nil {
+			return nil, &json.MarshalerError{Type: reflect.TypeOf(obj), Err: err}
+		}
+		if isCompactJSON(data) {
+			return json.RawMessage(data), nil
+		}
+	}
 	data, err := jsonMarshal(obj)
 	if err != nil {
 		return nil, err
@@ -266,4 +283,57 @@ func jsonMarshal(obj any) ([]byte, error) {
 	}
 	// json.Encoder.Encode adds a trailing newline. Trim it to be consistent with json.Marshal.
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// encodeResult encodes a successful response by writing the envelope around
+// its result, which is already encoded, instead of encoding the result again.
+// A result can be the largest part of a message, so this saves a copy of it.
+// It reports false when the result could change in a re-encode, or when the
+// response is not a plain success; the caller then encodes it as usual.
+func encodeResult(resp *Response) ([]byte, bool) {
+	if resp.Error != nil || resp.ID.value == nil || len(resp.Result) == 0 || !isCompactJSON(resp.Result) {
+		return nil, false
+	}
+	id, err := jsonMarshal(resp.ID.value)
+	if err != nil {
+		return nil, false
+	}
+	const head, sep, tail = `{"jsonrpc":"` + wireVersion + `","id":`, `,"result":`, `}`
+	data := make([]byte, 0, len(head)+len(id)+len(sep)+len(resp.Result)+len(tail))
+	data = append(data, head...)
+	data = append(data, id...)
+	data = append(data, sep...)
+	data = append(data, resp.Result...)
+	data = append(data, tail...)
+	return data, true
+}
+
+// isCompactJSON reports whether data is valid JSON with no whitespace that
+// json.Compact would remove, so a re-encode would leave it byte for byte the
+// same. Line breaks matter most: a raw one would split a message on the stdio
+// transport. JSON strings cannot hold a raw control character, so any
+// whitespace byte here is between tokens.
+func isCompactJSON(data []byte) bool {
+	if !json.Valid(data) {
+		return false
+	}
+	inString, escaped := false, false
+	for _, c := range data {
+		switch {
+		case escaped:
+			escaped = false
+		case inString:
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			return false
+		}
+	}
+	return true
 }
