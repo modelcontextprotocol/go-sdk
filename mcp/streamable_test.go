@@ -1341,6 +1341,8 @@ func testStreamableHandler(t *testing.T, handler http.Handler, requests []stream
 	// block. When a request with that ID is received, the block is closed.
 	var mu sync.Mutex
 	blocks := make(map[int64]chan struct{})
+	requestIDs := make(map[int64]jsonrpc.ID)
+	ordinals := make(map[jsonrpc.ID]int64)
 	for _, req := range requests {
 		if req.onRequest > 0 {
 			blocks[req.onRequest] = make(chan struct{})
@@ -1369,6 +1371,16 @@ func testStreamableHandler(t *testing.T, handler http.Handler, requests []stream
 				t.Errorf("after all sync requests are complete, request still blocked on %d", request.onRequest)
 				return
 			}
+			mu.Lock()
+			request.messages = slices.Clone(request.messages)
+			for index, message := range request.messages {
+				if response, ok := message.(*jsonrpc.Response); ok {
+					copy := *response
+					copy.ID = requestIDs[request.onRequest]
+					request.messages[index] = &copy
+				}
+			}
+			mu.Unlock()
 		}
 
 		// Collect messages received during this request, unblock other steps
@@ -1389,13 +1401,23 @@ func testStreamableHandler(t *testing.T, handler http.Handler, requests []stream
 					// Encountered a server->client request. We should have a
 					// response queued. Otherwise, we may deadlock.
 					mu.Lock()
-					if block, ok := blocks[req.ID.Raw().(int64)]; ok {
-						close(block)
+					ordinal, seen := ordinals[req.ID]
+					if !seen {
+						ordinal = int64(len(ordinals) + 1)
+						ordinals[req.ID], requestIDs[ordinal] = ordinal, req.ID
+					}
+					if block, ok := blocks[ordinal]; ok {
+						if !seen {
+							close(block)
+						}
 					} else {
 						t.Errorf("no queued response for %v", req.ID)
 						cancel()
 					}
 					mu.Unlock()
+					normalized := *req
+					normalized.ID = jsonrpc2.Int64ID(ordinal)
+					m = &normalized
 				}
 				got = append(got, m)
 				if request.closeAfter > 0 && len(got) == request.closeAfter {

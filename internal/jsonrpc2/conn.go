@@ -6,11 +6,11 @@ package jsonrpc2
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/internal/json"
@@ -28,8 +28,6 @@ import (
 // Some of the complexity of the Connection type is grown out of its usage in
 // gopls: it could probably be simplified based on our usage in MCP.
 type Connection struct {
-	seq int64 // must only be accessed using atomic operations
-
 	stateMu sync.Mutex
 	state   inFlightState // accessed only in updateInFlight
 	done    chan struct{} // closed (under stateMu) when state.closed is true and all goroutines have completed
@@ -306,8 +304,7 @@ func (c *Connection) Notify(ctx context.Context, method string, params any) (err
 // You do not have to wait for the response, it can just be ignored if not needed.
 // If sending the call failed, the response will be ready and have the error in it.
 func (c *Connection) Call(ctx context.Context, method string, params any) *AsyncCall {
-	// Generate a new request identifier.
-	id := Int64ID(atomic.AddInt64(&c.seq, 1))
+	id := StringID(rand.Text())
 
 	ac := &AsyncCall{
 		id:    id,

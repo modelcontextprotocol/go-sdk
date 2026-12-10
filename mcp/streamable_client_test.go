@@ -174,8 +174,17 @@ var (
 		ProtocolVersion: protocolVersion20251125,
 		ServerInfo:      &Implementation{Name: "testServer", Version: "v1.0.0"},
 	}
-	initResp = resp(1, initResult, nil)
 )
+
+func streamableReply(t *testing.T, result any) func(*jsonrpc.Request) (string, int) {
+	return func(request *jsonrpc.Request) (string, int) {
+		response, err := jsonrpc2.NewResponse(request.ID, result, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return jsonBody(t, response), http.StatusOK
+	}
+}
 
 func jsonBody(t *testing.T, msg jsonrpc2.Message) string {
 	data, err := jsonrpc2.EncodeMessage(msg)
@@ -200,7 +209,7 @@ func TestStreamableClientConnect_InitializeDoesNotInheritProtocolVersion(t *test
 					"Content-Type":  "application/json",
 					sessionIDHeader: "123",
 				},
-				body: jsonBody(t, initResp),
+				responseFunc: streamableReply(t, initResult),
 			},
 			// Requests after negotiation are left unchecked here: which source wins
 			// once initializedResult is set is #1162, not this handshake.
@@ -246,7 +255,7 @@ func TestStreamableClientTransportLifecycle(t *testing.T) {
 					"Content-Type":  "application/json",
 					sessionIDHeader: "123",
 				},
-				body: jsonBody(t, initResp),
+				responseFunc: streamableReply(t, initResult),
 			},
 			{"POST", "123", notificationInitialized, ""}: {
 				status:              http.StatusAccepted,
@@ -267,9 +276,7 @@ func TestStreamableClientTransportLifecycle(t *testing.T) {
 
 	transport := &StreamableClientTransport{Endpoint: httpServer.URL}
 	client := NewClient(testImpl, nil)
-	// Pin to 2025-11-25: the fixture's canned initialize response uses
-	// hardcoded id=1, which only matches when initialize is the first
-	// request. Under 2026-07-28 the client probes server/discover first.
+	// Pin the legacy protocol to exercise initialize rather than discovery.
 	session, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 	if err != nil {
 		t.Fatalf("client.Connect() failed: %v", err)
@@ -300,7 +307,7 @@ func TestStreamableClientRedundantDelete(t *testing.T) {
 					"Content-Type":  "application/json",
 					sessionIDHeader: "123",
 				},
-				body: jsonBody(t, initResp),
+				responseFunc: streamableReply(t, initResult),
 			},
 			{"POST", "123", notificationInitialized, ""}: {
 				status:              http.StatusAccepted,
@@ -320,9 +327,7 @@ func TestStreamableClientRedundantDelete(t *testing.T) {
 
 	transport := &StreamableClientTransport{Endpoint: httpServer.URL}
 	client := NewClient(testImpl, nil)
-	// Pin to 2025-11-25: the fixture's canned initialize response uses
-	// hardcoded id=1, which only matches when initialize is the first
-	// request. Under 2026-07-28 the client probes server/discover first.
+	// Pin the legacy protocol to exercise initialize rather than discovery.
 	session, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 	if err != nil {
 		t.Fatalf("client.Connect() failed: %v", err)
@@ -408,7 +413,7 @@ func TestStreamableClientGETHandling(t *testing.T) {
 							"Content-Type":  "application/json; charset=utf-8", // should ignore the charset
 							sessionIDHeader: "123",
 						},
-						body: jsonBody(t, initResp),
+						responseFunc: streamableReply(t, initResult),
 					},
 					{"POST", "123", notificationInitialized, ""}: {
 						status:              http.StatusAccepted,
@@ -479,7 +484,7 @@ func TestStreamableClientStrictness(t *testing.T) {
 							"Content-Type":  "application/json",
 							sessionIDHeader: "123",
 						},
-						body: jsonBody(t, initResp),
+						responseFunc: streamableReply(t, initResult),
 					},
 					{"POST", "123", notificationInitialized, ""}: {
 						status:              test.initializedStatus,
@@ -497,8 +502,8 @@ func TestStreamableClientStrictness(t *testing.T) {
 							"Content-Type":  "application/json",
 							sessionIDHeader: "123",
 						},
-						body:     jsonBody(t, resp(2, &ListToolsResult{Tools: []*Tool{}}, nil)),
-						optional: true,
+						responseFunc: streamableReply(t, &ListToolsResult{Tools: []*Tool{}}),
+						optional:     true,
 					},
 					{"DELETE", "123", "", ""}: {optional: true},
 				},
@@ -508,10 +513,7 @@ func TestStreamableClientStrictness(t *testing.T) {
 
 			transport := &StreamableClientTransport{Endpoint: httpServer.URL, strict: test.strict}
 			client := NewClient(testImpl, nil)
-			// Pin to 2025-11-25: the fixture's canned initialize response
-			// uses hardcoded id=1, which only matches when initialize is
-			// the first request. Under 2026-07-28 the client probes
-			// server/discover first.
+			// Pin the legacy protocol to exercise initialize rather than discovery.
 			session, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 			if (err != nil) != test.wantConnectError {
 				t.Errorf("client.Connect() returned error %v; want error: %t", err, test.wantConnectError)
@@ -622,7 +624,7 @@ func TestStreamableClientResumption_Cancelled(t *testing.T) {
 							"Content-Type":  "application/json",
 							sessionIDHeader: "123",
 						},
-						body: jsonBody(t, initResp),
+						responseFunc: streamableReply(t, initResult),
 					},
 					{"POST", "123", notificationInitialized, ""}: {
 						status:              http.StatusAccepted,
@@ -650,7 +652,7 @@ data: { "jsonrpc": "2.0", "method": "notifications/message", "params": { "level"
 							"Content-Type":  "application/json",
 							sessionIDHeader: "123",
 						},
-						body: jsonBody(t, resp(3, &ListToolsResult{Tools: []*Tool{}}, nil)),
+						responseFunc: streamableReply(t, &ListToolsResult{Tools: []*Tool{}}),
 					},
 					{"GET", "123", "", "1"}: {
 						header: header{
@@ -669,10 +671,7 @@ data: { "jsonrpc": "2.0", "method": "notifications/message", "params": { "level"
 
 			transport := &StreamableClientTransport{Endpoint: httpServer.URL}
 			client := NewClient(testImpl, nil)
-			// Pin to 2025-11-25: the fixture's canned initialize response
-			// uses hardcoded id=1, which only matches when initialize is
-			// the first request. Under 2026-07-28 the client probes
-			// server/discover first.
+			// Pin the legacy protocol to exercise initialize rather than discovery.
 			cs, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 			if err != nil {
 				t.Fatal(err)
@@ -769,7 +768,7 @@ func TestStreamableClientTransientErrors(t *testing.T) {
 							"Content-Type":  "application/json",
 							sessionIDHeader: "123",
 						},
-						body: jsonBody(t, initResp),
+						responseFunc: streamableReply(t, initResult),
 					},
 					{"POST", "123", notificationInitialized, ""}: {
 						status:              http.StatusAccepted,
@@ -788,7 +787,7 @@ func TestStreamableClientTransientErrors(t *testing.T) {
 							if !returnedError.Swap(true) && test.transientStatus != 0 {
 								return "", test.transientStatus
 							}
-							return jsonBody(t, resp(r.ID.Raw().(int64), &ListToolsResult{Tools: []*Tool{}}, nil)), 0
+							return jsonBody(t, &jsonrpc.Response{ID: r.ID, Result: mustMarshal(&ListToolsResult{Tools: []*Tool{}})}), 0
 						},
 						optional: true,
 					},
@@ -801,10 +800,7 @@ func TestStreamableClientTransientErrors(t *testing.T) {
 
 			transport := &StreamableClientTransport{Endpoint: httpServer.URL}
 			client := NewClient(testImpl, nil)
-			// Pin to 2025-11-25: the fixture's canned initialize response
-			// uses hardcoded id=1, which only matches when initialize is
-			// the first request. Under 2026-07-28 the client probes
-			// server/discover first.
+			// Pin the legacy protocol to exercise initialize rather than discovery.
 			session, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 			if err != nil {
 				t.Fatalf("Connect failed: %v", err)
@@ -862,7 +858,7 @@ func TestStreamableClientRetryWithoutProgress(t *testing.T) {
 					"Content-Type":  "application/json",
 					sessionIDHeader: "test-session",
 				},
-				body: jsonBody(t, initResp),
+				responseFunc: streamableReply(t, initResult),
 			},
 			{"POST", "test-session", notificationInitialized, ""}: {
 				status:              http.StatusAccepted,
@@ -908,9 +904,7 @@ data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info"
 		MaxRetries: maxRetries,
 	}
 	client := NewClient(testImpl, nil)
-	// Pin to 2025-11-25: the fixture's canned initialize response uses
-	// hardcoded id=1, which only matches when initialize is the first
-	// request. Under 2026-07-28 the client probes server/discover first.
+	// Pin the legacy protocol to exercise initialize rather than discovery.
 	session, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 	if err != nil {
 		t.Fatalf("Connect failed: %v", err)
@@ -968,7 +962,7 @@ func TestStreamableClientDisableStandaloneSSE(t *testing.T) {
 							"Content-Type":  "application/json",
 							sessionIDHeader: "123",
 						},
-						body: jsonBody(t, initResp),
+						responseFunc: streamableReply(t, initResult),
 					},
 					{"POST", "123", notificationInitialized, ""}: {
 						status:              http.StatusAccepted,
@@ -995,10 +989,7 @@ func TestStreamableClientDisableStandaloneSSE(t *testing.T) {
 				DisableStandaloneSSE: test.disableStandaloneSSE,
 			}
 			client := NewClient(testImpl, nil)
-			// Pin to 2025-11-25: the fixture's canned initialize response
-			// uses hardcoded id=1, which only matches when initialize is
-			// the first request. Under 2026-07-28 the client probes
-			// server/discover first.
+			// Pin the legacy protocol to exercise initialize rather than discovery.
 			session, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 			if err != nil {
 				t.Fatalf("client.Connect() failed: %v", err)
@@ -1089,7 +1080,7 @@ func TestStreamableClientOAuth_AuthorizationHeader(t *testing.T) {
 					"Content-Type":  "application/json",
 					sessionIDHeader: "123",
 				},
-				body: jsonBody(t, initResp),
+				responseFunc: streamableReply(t, initResult),
 			},
 			{"POST", "123", notificationInitialized, ""}: {
 				status:              http.StatusAccepted,
@@ -1117,9 +1108,7 @@ func TestStreamableClientOAuth_AuthorizationHeader(t *testing.T) {
 		OAuthHandler: oauthHandler,
 	}
 	client := NewClient(testImpl, nil)
-	// Pin to 2025-11-25: the fixture's canned initialize response uses
-	// hardcoded id=1, which only matches when initialize is the first
-	// request. Under 2026-07-28 the client probes server/discover first.
+	// Pin the legacy protocol to exercise initialize rather than discovery.
 	session, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 	if err != nil {
 		t.Fatalf("client.Connect() failed: %v", err)
@@ -1139,7 +1128,7 @@ func TestStreamableClientOAuth_401(t *testing.T) {
 					"Content-Type":  "application/json",
 					sessionIDHeader: "123",
 				},
-				body: jsonBody(t, initResp),
+				responseFunc: streamableReply(t, initResult),
 			},
 		},
 	}
@@ -1216,7 +1205,7 @@ func TestStreamableClientOAuth_CancelledAuthorize_NoReprompt(t *testing.T) {
 					"Content-Type":  "application/json",
 					sessionIDHeader: "123",
 				},
-				body: jsonBody(t, initResp),
+				responseFunc: streamableReply(t, initResult),
 			},
 		},
 	}
@@ -1494,7 +1483,7 @@ func TestStreamableClientConnect_DiscoverSuccess(t *testing.T) {
 					gotDiscoverMu.Lock()
 					gotDiscover = r
 					gotDiscoverMu.Unlock()
-					return jsonBody(t, resp(1, discoverResult, nil)), http.StatusOK
+					return streamableReply(t, discoverResult)(r)
 				},
 			},
 			{"DELETE", "sess-1", "", ""}: {optional: true},
@@ -2199,7 +2188,7 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 						},
 						wantProtocolVersion: protocolVersion20260728,
 						responseFunc: func(r *jsonrpc.Request) (string, int) {
-							return jsonBody(t, resp(r.ID.Raw().(int64), discoverResult, nil)), http.StatusOK
+							return jsonBody(t, &jsonrpc.Response{ID: r.ID, Result: mustMarshal(discoverResult)}), http.StatusOK
 						},
 					},
 					{"POST", "", methodInitialize, ""}: {
@@ -2220,7 +2209,7 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 							if callsServed.Add(1) == 1 {
 								return test.callBody, test.callStatus
 							}
-							return jsonBody(t, resp(r.ID.Raw().(int64), &CallToolResult{}, nil)), 0
+							return jsonBody(t, &jsonrpc.Response{ID: r.ID, Result: mustMarshal(&CallToolResult{})}), 0
 						},
 						optional: true,
 					},
@@ -2281,7 +2270,7 @@ func TestStreamableClient_StatelessSubscriptionsListen404(t *testing.T) {
 				},
 				wantProtocolVersion: protocolVersion20260728,
 				responseFunc: func(r *jsonrpc.Request) (string, int) {
-					return jsonBody(t, resp(r.ID.Raw().(int64), discoverResult, nil)), http.StatusOK
+					return jsonBody(t, &jsonrpc.Response{ID: r.ID, Result: mustMarshal(discoverResult)}), http.StatusOK
 				},
 			},
 			{"POST", "", methodSubscriptionsListen, ""}: {
@@ -2295,7 +2284,7 @@ func TestStreamableClient_StatelessSubscriptionsListen404(t *testing.T) {
 			{"POST", "", methodListTools, ""}: {
 				header: header{"Content-Type": "application/json"},
 				responseFunc: func(r *jsonrpc.Request) (string, int) {
-					return jsonBody(t, resp(r.ID.Raw().(int64), &ListToolsResult{Tools: []*Tool{}}, nil)), http.StatusOK
+					return jsonBody(t, &jsonrpc.Response{ID: r.ID, Result: mustMarshal(&ListToolsResult{Tools: []*Tool{}})}), http.StatusOK
 				},
 				optional: true,
 			},
@@ -2344,7 +2333,10 @@ func TestStreamableClientConnect_ColonlessSSELine(t *testing.T) {
 							"Content-Type":  "text/event-stream",
 							sessionIDHeader: "test-session",
 						},
-						body: extra + "data: " + jsonBody(t, initResp) + "\n\n",
+						responseFunc: func(request *jsonrpc.Request) (string, int) {
+							body, status := streamableReply(t, initResult)(request)
+							return extra + "data: " + body + "\n\n", status
+						},
 					},
 					{"POST", "test-session", notificationInitialized, ""}: {
 						status:              http.StatusAccepted,
@@ -2404,7 +2396,7 @@ func TestStreamableClientLoggingTransport(t *testing.T) {
 							"Content-Type":  "application/json",
 							sessionIDHeader: "123",
 						},
-						body: jsonBody(t, initResp),
+						responseFunc: streamableReply(t, initResult),
 					},
 					{"POST", "123", notificationInitialized, ""}: {
 						status:              http.StatusAccepted,
@@ -2412,7 +2404,7 @@ func TestStreamableClientLoggingTransport(t *testing.T) {
 					},
 					{"POST", "123", methodPing, ""}: {
 						header:              header{"Content-Type": "application/json"},
-						body:                jsonBody(t, resp(2, &emptyResult{}, nil)),
+						responseFunc:        streamableReply(t, &emptyResult{}),
 						wantProtocolVersion: protocolVersion20251125,
 					},
 					{"GET", "123", "", ""}: {

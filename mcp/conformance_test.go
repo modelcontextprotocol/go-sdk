@@ -363,6 +363,21 @@ func runServerTest(t *testing.T, test *conformanceTest) {
 	}
 	ss.Wait()
 
+	// Fixture IDs express request order, independent of the allocator.
+	normalizeRequestIDs := func(messages []jsonrpc.Message) {
+		var sequence int64
+		for index, message := range messages {
+			if request, ok := message.(*jsonrpc.Request); ok && request.IsCall() {
+				sequence++
+				normalized := *request
+				normalized.ID = jsonrpc2.Int64ID(sequence)
+				messages[index] = &normalized
+			}
+		}
+	}
+	normalizeRequestIDs(serverMessages)
+	normalizeRequestIDs(test.server)
+
 	// Handle server output. If -update is set, write the 'server' file.
 	// Otherwise, compare with expected.
 	if *update {

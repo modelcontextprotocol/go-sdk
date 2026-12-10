@@ -7,6 +7,7 @@ package mcp_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"slices"
@@ -38,12 +39,24 @@ func ExampleLoggingTransport() {
 
 	// Sort for stability: reads are concurrent to writes.
 	for _, line := range slices.Sorted(strings.SplitSeq(b.String(), "\n")) {
-		fmt.Println(line)
+		prefix, body, ok := strings.Cut(line, ": ")
+		if !ok {
+			fmt.Println(line)
+			continue
+		}
+		var message map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &message); err != nil {
+			log.Fatal(err)
+		}
+		if identifier, ok := message["id"]; ok {
+			body = strings.Replace(body, string(identifier), `"request-id"`, 1)
+		}
+		fmt.Println(prefix + ": " + body)
 	}
 
 	// Output:
-	// read: {"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"server","version":"v0.0.1"}},"ttlMs":0,"cacheScope":"public","supportedVersions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"],"capabilities":{"logging":{}}}}
-	// write: {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{"roots":{}},"io.modelcontextprotocol/clientInfo":{"name":"client","version":"v0.0.1"},"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}
+	// read: {"jsonrpc":"2.0","id":"request-id","result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"server","version":"v0.0.1"}},"ttlMs":0,"cacheScope":"public","supportedVersions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"],"capabilities":{"logging":{}}}}
+	// write: {"jsonrpc":"2.0","id":"request-id","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{"roots":{}},"io.modelcontextprotocol/clientInfo":{"name":"client","version":"v0.0.1"},"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}
 }
 
 // !-loggingtransport

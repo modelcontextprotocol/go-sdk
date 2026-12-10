@@ -11,17 +11,89 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/internal/jsonrpc2"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
+
+func TestMultiRoundTripRetryAfterReconnect(t *testing.T) {
+	t.Run("Given a stateless input request, when a new client resumes it, assert that the request ID changes and the continuation completes", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		requestIDs := make(chan jsonrpc.ID, 2)
+		server := NewServer(testImpl, nil)
+		AddTool(server, &Tool{Name: "connect"}, func(_ context.Context, request *CallToolRequest, _ struct{}) (*CallToolResult, any, error) {
+			requestIDs <- request.ID
+			if request.Params.RequestState == "" {
+				return &CallToolResult{
+					RequestState: "opaque-state",
+					InputRequests: InputRequestMap{"connect-account": &ElicitParams{
+						Mode: "url", URL: "https://example.com/connect", Message: "Connect account", ElicitationID: "browser-flow",
+					}},
+				}, nil, nil
+			}
+			response, ok := request.Params.InputResponses["connect-account"].(*ElicitResult)
+			if request.Params.RequestState != "opaque-state" || !ok || response.Action != "accept" {
+				return nil, nil, errors.New("continuation changed")
+			}
+			return &CallToolResult{Content: []Content{&TextContent{Text: "connected"}}}, nil, nil
+		})
+		endpoint := httptest.NewServer(NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+		t.Cleanup(endpoint.Close)
+		connect := func() *ClientSession {
+			t.Helper()
+			client := NewClient(testImpl, &ClientOptions{
+				Capabilities:   &ClientCapabilities{Elicitation: &ElicitationCapabilities{URL: &URLElicitationCapabilities{}}},
+				MultiRoundTrip: &MultiRoundTripOptions{Disabled: true},
+			})
+			session, err := client.Connect(ctx, &StreamableClientTransport{Endpoint: endpoint.URL}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := session.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			return session
+		}
+		first := connect()
+		result, err := first.CallTool(ctx, &CallToolParams{Name: "connect"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.NeedsInput() {
+			t.Fatal("tool completed without requesting input")
+		}
+		if err := first.Close(); err != nil {
+			t.Fatal(err)
+		}
+		result, err = connect().CallTool(ctx, &CallToolParams{
+			Name: "connect", RequestState: result.RequestState,
+			InputResponses: InputResponseMap{"connect-account": &ElicitResult{Action: "accept"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.IsError || result.NeedsInput() || len(result.Content) != 1 || result.Content[0].(*TextContent).Text != "connected" {
+			t.Fatalf("resumed result = %#v", result)
+		}
+		initialID, retryID := <-requestIDs, <-requestIDs
+		if initialID == retryID {
+			t.Errorf("initial and resumed request IDs are both %v", initialID)
+		}
+	})
+}
 
 func TestMultiRoundTrip_ManualRetry(t *testing.T) {
 	type deployResult struct {
