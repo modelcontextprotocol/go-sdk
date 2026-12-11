@@ -52,13 +52,20 @@ func writeEvent(w http.ResponseWriter, evt Event) (int, error) {
 	if evt.Retry != "" {
 		fmt.Fprintf(&b, "retry: %s\n", evt.Retry)
 	}
-	// Write the payload directly into a pre-grown buffer to avoid the extra
-	// copy from string(evt.Data) and repeated buffer regrowths.
-	b.Grow(len("data: \n\n") + len(evt.Data))
+	// Write the payload on its own rather than copy it into b: it can be
+	// megabytes, and the ResponseWriter buffers the three writes anyway.
 	b.WriteString("data: ")
-	b.Write(evt.Data)
-	b.WriteString("\n\n")
 	n, err := w.Write(b.Bytes())
+	if err == nil {
+		var m int
+		m, err = w.Write(evt.Data)
+		n += m
+	}
+	if err == nil {
+		var m int
+		m, err = w.Write([]byte("\n\n"))
+		n += m
+	}
 	rc := http.NewResponseController(w)
 	// Ignore returned error as flushing is best-effort.
 	_ = rc.Flush()
