@@ -344,7 +344,7 @@ func validateClientRegistrationURLs(meta *ClientRegistrationMetadata) error {
 	}
 
 	for _, u := range urls {
-		if err := checkURLScheme(u.value); err != nil {
+		if err := checkHTTPOrHTTPS(u.value); err != nil {
 			return fmt.Errorf("%s: %w", u.name, err)
 		}
 	}

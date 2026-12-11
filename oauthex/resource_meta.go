@@ -136,13 +136,24 @@ func GetProtectedResourceMetadata(ctx context.Context, metadataURL, resourceURL 
 	if prm.Resource != resourceURL {
 		return nil, fmt.Errorf("got metadata resource %q, want %q", prm.Resource, resourceURL)
 	}
-	// Validate the authorization server URLs to prevent XSS attacks (see #526).
 	for i, u := range prm.AuthorizationServers {
-		if err := checkURLScheme(u); err != nil {
-			return nil, fmt.Errorf("authorization_servers[%d]: %v", i, err)
-		}
 		if err := checkHTTPSOrLoopback(u); err != nil {
 			return nil, fmt.Errorf("authorization_servers[%d]: %v", i, err)
+		}
+	}
+	if err := checkHTTPSOrLoopback(prm.JWKSURI); err != nil {
+		return nil, fmt.Errorf("jwks_uri: %v", err)
+	}
+	for _, u := range []struct {
+		name  string
+		value string
+	}{
+		{"resource_documentation", prm.ResourceDocumentation},
+		{"resource_policy_uri", prm.ResourcePolicyURI},
+		{"resource_tos_uri", prm.ResourceTOSURI},
+	} {
+		if err := checkHTTPOrHTTPS(u.value); err != nil {
+			return nil, fmt.Errorf("%s: %v", u.name, err)
 		}
 	}
 	return prm, nil
