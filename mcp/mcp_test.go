@@ -4206,6 +4206,82 @@ func TestSubscriptionsListen_ResubscribeOutlivesEarlierTeardown(t *testing.T) {
 	})
 }
 
+// TestResourceSubscriptionsCleanedOnDisconnect verifies that when a session
+// disconnects without unsubscribing, disconnect removes the URI key once no
+// sessions remain subscribed to it.
+func TestResourceSubscriptionsCleanedOnDisconnect(t *testing.T) {
+	ctx := context.Background()
+	server := NewServer(testImpl, &ServerOptions{
+		SubscribeHandler:   func(context.Context, *SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *UnsubscribeRequest) error { return nil },
+	})
+	client := NewClient(testImpl, nil)
+
+	connect := func() (*ClientSession, *ServerSession) {
+		t.Helper()
+		ct, st := NewInMemoryTransports()
+		ss, err := server.Connect(ctx, st, nil)
+		if err != nil {
+			t.Fatalf("server connect: %v", err)
+		}
+		cs, err := client.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+		if err != nil {
+			t.Fatalf("client connect: %v", err)
+		}
+		return cs, ss
+	}
+	subscribedURIs := func() int {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return len(server.resourceSubscriptions)
+	}
+
+	// Two sessions subscribe to the same URI, a third to another URI.
+	cs1, ss1 := connect()
+	cs2, ss2 := connect()
+	cs3, ss3 := connect()
+	for _, cs := range []*ClientSession{cs1, cs2} {
+		if err := cs.Subscribe(ctx, &SubscribeParams{URI: "file:///shared"}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+	}
+	if err := cs3.Subscribe(ctx, &SubscribeParams{URI: "file:///other"}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if got := subscribedURIs(); got != 2 {
+		t.Fatalf("got %d subscribed URIs, want 2", got)
+	}
+
+	// One of the two sessions on the shared URI disconnects: the key must
+	// stay, since the other session is still subscribed.
+	if err := cs1.Close(); err != nil {
+		t.Fatalf("client close: %v", err)
+	}
+	if err := ss1.Wait(); err != nil {
+		t.Fatalf("server wait: %v", err)
+	}
+	if got := subscribedURIs(); got != 2 {
+		t.Fatalf("after first disconnect: got %d subscribed URIs, want 2", got)
+	}
+
+	// The remaining sessions disconnect without unsubscribing: no URI keys
+	// may be left behind.
+	for _, pair := range []struct {
+		cs *ClientSession
+		ss *ServerSession
+	}{{cs2, ss2}, {cs3, ss3}} {
+		if err := pair.cs.Close(); err != nil {
+			t.Fatalf("client close: %v", err)
+		}
+		if err := pair.ss.Wait(); err != nil {
+			t.Fatalf("server wait: %v", err)
+		}
+	}
+	if got := subscribedURIs(); got != 0 {
+		t.Errorf("after all disconnects: got %d subscribed URIs, want 0", got)
+	}
+}
+
 // uriListens is a 2026-07-28 session with a server that serves one resource,
 // for the tests that hold listens open on its URI. The server counts the calls
 // to its SubscribeHandler and UnsubscribeHandler, and the client reports each
