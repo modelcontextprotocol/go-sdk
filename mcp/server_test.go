@@ -2607,6 +2607,50 @@ func TestServerSubscribe_LegacyResubscribeReplacesID(t *testing.T) {
 	}
 }
 
+func TestServerDisconnect_DropsEmptyResourceSubscriptions(t *testing.T) {
+	const uri = "file:///r1"
+	server := NewServer(testImpl, &ServerOptions{
+		SubscribeHandler:   func(context.Context, *SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *UnsubscribeRequest) error { return nil },
+	})
+	ctx := t.Context()
+	subscribe := func() (*ClientSession, *ServerSession) {
+		ct, st := NewInMemoryTransports()
+		ss, err := server.Connect(ctx, st, nil)
+		if err != nil {
+			t.Fatalf("server connect: %v", err)
+		}
+		cs, err := NewClient(testImpl, nil).Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+		if err != nil {
+			t.Fatalf("client connect: %v", err)
+		}
+		if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		return cs, ss
+	}
+	hasEntry := func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		_, ok := server.resourceSubscriptions[uri]
+		return ok
+	}
+	cs1, ss1 := subscribe()
+	cs2, ss2 := subscribe()
+
+	cs1.Close()
+	ss1.Wait()
+	if !hasEntry() {
+		t.Fatalf("no entry for %s after one of its two subscribers disconnected", uri)
+	}
+
+	cs2.Close()
+	ss2.Wait()
+	if hasEntry() {
+		t.Errorf("entry for %s still present after its last subscriber disconnected", uri)
+	}
+}
+
 // TestServerHandle_LegacyCallBeforeInitialize asserts that a call carrying no
 // new-protocol `_meta` is refused on a session that has not completed
 // 'initialize', whichever branch of the method switch it lands in. The
