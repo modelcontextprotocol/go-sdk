@@ -1522,6 +1522,12 @@ func (s *Server) Run(ctx context.Context, t Transport) error {
 		s.opts.Logger.Error("server run cancelled", "error", ctx.Err())
 		return ctx.Err()
 	case err := <-ssClosed:
+		if st, ok := t.(httpSwitchingTransport); ok {
+			if switched, herr := st.continueAfterSession(ctx, s); switched {
+				s.opts.Logger.Info("server HTTP connection ended", "error", herr)
+				return herr
+			}
+		}
 		if err != nil {
 			s.opts.Logger.Error("server session ended with error", "error", err)
 		} else {
@@ -1608,6 +1614,9 @@ func (s *Server) Connect(ctx context.Context, t Transport, opts *ServerSessionOp
 	// guarantee of seeing this write, and -race flags it.
 	ss.mu.Lock()
 	ss.supportedVersions = filterSupportedVersions(t, s.protocolVersions)
+	if a, ok := t.(extraVersionAdvertiser); ok {
+		ss.supportedVersions = append(a.extraAdvertisedVersions(), ss.supportedVersions...)
+	}
 	ss.mu.Unlock()
 
 	// Start keepalive before returning the session to avoid race conditions with Close.

@@ -439,6 +439,17 @@ func (c *Client) discover(ctx context.Context, cs *ClientSession) (*InitializeRe
 	req := &DiscoverRequest{Session: cs, Params: params}
 	res, err := handleSend[*DiscoverResult](ctx, methodDiscover, req)
 	if err != nil {
+		// A server that only speaks HTTP/2 over STDIO rejects discovery with
+		// -32022 listing that revision; switch, then discover over HTTP/2.
+		if switched, serr := maybeSwitchToHTTP2OnError(ctx, cs.mcpConn, err); switched {
+			if serr != nil {
+				return nil, serr
+			}
+			return c.discover(ctx, cs)
+		}
+		return nil, err
+	}
+	if err := maybeSwitchToHTTP2(ctx, cs.mcpConn, res); err != nil {
 		return nil, err
 	}
 
