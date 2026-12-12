@@ -5,10 +5,13 @@
 package skills
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"mime"
 	"net/url"
 	"os"
@@ -24,10 +27,11 @@ import (
 )
 
 // DirectoryCacheOptions configures catalog caching. A zero value builds the
-// catalog on the first request and caches it indefinitely.
+// catalog on the first request. Reads invalidate it if a file changes or disappears.
 type DirectoryCacheOptions struct {
 	// Preload builds the catalog during provider construction, so scan and
-	// validation errors are returned by the constructor.
+	// catalog validation errors are returned by the constructor. Invalid skill
+	// headers are skipped, as in live discovery.
 	Preload bool
 	// MaxAge makes the catalog expire after this duration. The next request
 	// rebuilds an expired catalog. A zero value disables expiry.
@@ -49,6 +53,8 @@ type DirectoryOptions struct {
 }
 
 // DirectoryProvider discovers and serves skills from a filesystem.
+// It skips dot-prefixed entries and logs a warning for invalid skill headers.
+// Publish only directories whose remaining files are safe for clients to read.
 type DirectoryProvider struct {
 	fsys              fs.FS
 	osPath            string
@@ -70,8 +76,7 @@ type DirectoryProvider struct {
 type catalogMode int
 
 const (
-	catalogPaths catalogMode = iota
-	catalogMetadata
+	catalogMetadata catalogMode = iota
 	catalogManifests
 )
 
@@ -86,7 +91,7 @@ type directoryCatalog struct {
 
 type catalogFile struct {
 	path     string
-	mimeType string
+	digest   string
 	resource *mcp.Resource
 }
 
@@ -272,12 +277,14 @@ func (p *DirectoryProvider) GetSkill(ctx context.Context, req *GetSkillRequest) 
 	return &GetSkillResult{Skill: skill}, nil
 }
 
-// ReadResource resolves and reads a current skill resource.
+// ReadResource resolves and reads a current skill resource. If the bytes differ
+// from the cached manifest, it invalidates the catalog and returns an error.
+// Fetch the skill again before retrying the read.
 func (p *DirectoryProvider) ReadResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 	if req == nil || req.Params == nil {
 		return nil, invalidParams("missing required uri")
 	}
-	catalog, err := p.catalog(ctx, catalogPaths)
+	catalog, err := p.catalog(ctx, catalogMetadata)
 	if err != nil {
 		return nil, err
 	}
@@ -287,13 +294,18 @@ func (p *DirectoryProvider) ReadResource(ctx context.Context, req *mcp.ReadResou
 	}
 	data, err := p.readFile(file.path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
+			p.markStale(catalog)
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
 		}
 		return nil, err
 	}
-	contents := &mcp.ResourceContents{URI: req.Params.URI, MIMEType: file.mimeType}
-	if textualMIME(file.mimeType) && utf8.Valid(data) {
+	if p.cacheEnabled && digestFile(data).digest != file.digest {
+		p.markStale(catalog)
+		return nil, fmt.Errorf("skills: resource %q changed, fetch the skill again", req.Params.URI)
+	}
+	contents := &mcp.ResourceContents{URI: req.Params.URI, MIMEType: file.resource.MIMEType}
+	if textualMIME(contents.MIMEType) && bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
 		contents.Text = string(data)
 	} else {
 		contents.Blob = data
@@ -336,6 +348,15 @@ func (p *DirectoryProvider) catalog(ctx context.Context, mode catalogMode) (*dir
 		return nil, err
 	}
 	return p.cached, nil
+}
+
+func (p *DirectoryProvider) markStale(catalog *directoryCatalog) {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	// A concurrent refresh may already have installed a newer catalog.
+	if p.cached == catalog {
+		p.stale = true
+	}
 }
 
 func (p *DirectoryProvider) refreshLocked(ctx context.Context) error {
@@ -384,6 +405,12 @@ func (p *DirectoryProvider) scanCatalog(ctx context.Context, mode catalogMode) (
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if name != "." && strings.HasPrefix(dirEntry.Name(), ".") {
+			if dirEntry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if dirEntry.Type()&fs.ModeSymlink != 0 {
 			return fmt.Errorf("skills: symlink %q is not supported", name)
 		}
@@ -412,35 +439,28 @@ func (p *DirectoryProvider) scanCatalog(ctx context.Context, mode catalogMode) (
 	}
 	digests := make(map[string]catalogDigest)
 	frontmatters := make(map[string]Frontmatter)
-	for _, skillDir := range skillDirs {
+	// Process children first so a malformed subtree cannot be published
+	// as supporting files of a valid parent.
+	for _, skillDir := range slices.Backward(skillDirs) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var frontmatter Frontmatter
-		if mode >= catalogMetadata || skillDir == "." && p.rootName == "" {
-			data, err := fs.ReadFile(fsys, path.Join(skillDir, "SKILL.md"))
-			if err != nil {
-				return nil, err
-			}
-			frontmatter, err = parseFrontmatter(data)
-			if err != nil {
-				return nil, fmt.Errorf("skills: parsing %s/SKILL.md: %w", skillDir, err)
-			}
-			frontmatters[path.Join(skillDir, "SKILL.md")] = frontmatter
-		}
-		segments := slices.Clone(p.prefix)
-		if skillDir == "." {
-			physicalName := p.rootName
-			if physicalName == "" {
-				physicalName = frontmatter.Name()
-			}
-			segments = append(segments, physicalName)
-		} else {
-			segments = append(segments, strings.Split(skillDir, "/")...)
-		}
-		rootURI, err := skillURI(segments)
+		name := path.Join(skillDir, "SKILL.md")
+		data, err := fs.ReadFile(fsys, name)
 		if err != nil {
 			return nil, err
+		}
+		skill, err := p.skillHeader(skillDir, data)
+		if err != nil {
+			slog.WarnContext(ctx, "skills: skipping invalid skill", "path", name, "error", err)
+			entries = slices.DeleteFunc(entries, func(e catalogEntry) bool { return withinDir(skillDir, e.path) })
+			continue
+		}
+		rootURI := strings.TrimSuffix(skill.URI, "/SKILL.md")
+		frontmatters[name] = skill.Frontmatter
+		if manifests {
+			// Hash the same bytes that supplied the frontmatter.
+			digests[name] = digestFile(data)
 		}
 		var resources []*Resource
 		limits := p.serverOptions.Limits
@@ -465,15 +485,11 @@ func (p *DirectoryProvider) scanCatalog(ctx context.Context, mode catalogMode) (
 				rel = strings.TrimPrefix(item.path, skillDir+"/")
 			}
 			resourceURI := rootURI + "/" + escapePath(rel)
-			mimeType := resourceMIME(item.path, rel)
-			file := catalogFile{path: item.path, mimeType: mimeType}
-			if mode >= catalogMetadata {
-				file.resource = &mcp.Resource{
-					URI: resourceURI, Name: path.Base(item.path), MIMEType: mimeType, Size: item.info.Size(),
-				}
-			}
-			catalog.files[resourceURI] = file
+			file := catalogFile{path: item.path, resource: &mcp.Resource{
+				URI: resourceURI, Name: path.Base(item.path), MIMEType: resourceMIME(item.path), Size: item.info.Size(),
+			}}
 			if !manifests {
+				catalog.files[resourceURI] = file
 				continue
 			}
 			totalSize += item.info.Size()
@@ -483,10 +499,12 @@ func (p *DirectoryProvider) scanCatalog(ctx context.Context, mode catalogMode) (
 				if err != nil {
 					return nil, err
 				}
-				sum := sha256.Sum256(data)
-				digest = catalogDigest{digest: fmt.Sprintf("sha256:%x", sum), size: int64(len(data))}
+				digest = digestFile(data)
 				digests[item.path] = digest
 			}
+			file.digest = digest.digest
+			file.resource.Size = digest.size
+			catalog.files[resourceURI] = file
 			resources = append(resources, &Resource{
 				URI:    resourceURI,
 				Digest: digest.digest,
@@ -496,7 +514,7 @@ func (p *DirectoryProvider) scanCatalog(ctx context.Context, mode catalogMode) (
 		p.addDirectories(catalog, skillDir, rootURI, entries)
 		if manifests {
 			slices.SortFunc(resources, func(a, b *Resource) int { return strings.Compare(a.URI, b.URI) })
-			skill := &Skill{URI: rootURI + "/SKILL.md", Frontmatter: frontmatter, Resources: StaticResources(resources...)}
+			skill.Resources = StaticResources(resources...)
 			if err := validateSkill(skill, p.serverOptions.Limits); err != nil {
 				return nil, err
 			}
@@ -508,9 +526,6 @@ func (p *DirectoryProvider) scanCatalog(ctx context.Context, mode catalogMode) (
 		}
 	}
 	for _, file := range catalog.files {
-		if file.resource == nil {
-			continue
-		}
 		if frontmatter, ok := frontmatters[file.path]; ok {
 			file.resource.Name = frontmatter.Name()
 			file.resource.Description = frontmatter.Description()
@@ -521,7 +536,7 @@ func (p *DirectoryProvider) scanCatalog(ctx context.Context, mode catalogMode) (
 	slices.SortFunc(catalog.skills, func(a, b *Skill) int { return strings.Compare(a.URI, b.URI) })
 	for uri := range catalog.dirs {
 		for i, resource := range catalog.dirs[uri] {
-			if file, ok := catalog.files[resource.URI]; ok && file.resource != nil {
+			if file, ok := catalog.files[resource.URI]; ok {
 				catalog.dirs[uri][i] = file.resource
 			}
 		}
@@ -537,6 +552,34 @@ func (p *DirectoryProvider) scanCatalog(ctx context.Context, mode catalogMode) (
 		}
 	}
 	return catalog, nil
+}
+
+func digestFile(data []byte) catalogDigest {
+	return catalogDigest{digest: fmt.Sprintf("sha256:%x", sha256.Sum256(data)), size: int64(len(data))}
+}
+
+func (p *DirectoryProvider) skillHeader(skillDir string, data []byte) (*Skill, error) {
+	frontmatter, err := parseFrontmatter(data)
+	if err != nil {
+		return nil, err
+	}
+	segments := slices.Clone(p.prefix)
+	if skillDir == "." {
+		physicalName := p.rootName
+		if physicalName == "" {
+			physicalName = frontmatter.Name()
+		}
+		segments = append(segments, physicalName)
+	} else {
+		segments = append(segments, strings.Split(skillDir, "/")...)
+	}
+	rootURI, err := skillURI(segments)
+	if err != nil {
+		return nil, err
+	}
+	// Validate the header even for metadata-only requests, before indexing files.
+	skill := &Skill{URI: rootURI + "/SKILL.md", Frontmatter: frontmatter, Resources: DynamicResources()}
+	return skill, validateSkill(skill, Limits{})
 }
 
 func (p *DirectoryProvider) addDirectories(catalog *directoryCatalog, skillDir, rootURI string, entries []catalogEntry) {
@@ -561,11 +604,8 @@ func (p *DirectoryProvider) addDirectories(catalog *directoryCatalog, skillDir, 
 				if isDirectory {
 					mimeType = "inode/directory"
 				} else {
-					mimeType = mime.TypeByExtension(path.Ext(part))
+					mimeType = resourceMIME(part)
 					size = item.info.Size()
-					if part == "SKILL.md" {
-						mimeType = "text/markdown"
-					}
 				}
 				catalog.dirs[parentURI] = append(catalog.dirs[parentURI], &mcp.Resource{
 					URI: childURI, Name: part, MIMEType: mimeType, Size: size,
@@ -629,12 +669,27 @@ func withinDir(dir, name string) bool {
 }
 
 func textualMIME(mimeType string) bool {
-	return strings.HasPrefix(mimeType, "text/") || strings.HasPrefix(mimeType, "application/json") || strings.HasPrefix(mimeType, "application/xml") || strings.HasPrefix(mimeType, "application/yaml")
+	typ, _, _ := strings.Cut(mimeType, ";")
+	switch typ {
+	case "", "application/json", "application/xml", "application/yaml", "application/toml", "application/x-sh":
+		return true
+	}
+	return strings.HasPrefix(typ, "text/")
 }
 
-func resourceMIME(filename, relative string) string {
-	if relative == "SKILL.md" {
+func resourceMIME(filename string) string {
+	ext := strings.ToLower(path.Ext(filename))
+	switch ext {
+	case ".md":
 		return "text/markdown"
+	case ".py":
+		return "text/x-python"
+	case ".sh":
+		return "application/x-sh"
+	case ".yaml", ".yml":
+		return "application/yaml"
+	case ".toml":
+		return "application/toml"
 	}
-	return mime.TypeByExtension(path.Ext(filename))
+	return mime.TypeByExtension(ext)
 }

@@ -6,9 +6,12 @@ package skills
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -40,64 +43,83 @@ func (p *DirectoryProvider) listResourcesMiddleware(next mcp.MethodHandler) mcp.
 		if method != "resources/list" {
 			return next(ctx, method, req)
 		}
-		byURI := make(map[string]*mcp.Resource)
-
-		// Merge the underlying listing before paginating: its opaque cursors and
-		// page boundaries need not match this provider's live URI-ordered catalog.
+		// Keep the server's opaque page cursor separate from the last URI
+		// emitted. A small output page can resume within the same server page.
 		request := *req.(*mcp.ListResourcesRequest)
 		params := mcp.ListResourcesParams{}
 		if request.Params != nil {
 			params = *request.Params
 			params.Meta = maps.Clone(params.Meta)
 		}
-		cursor := params.Cursor
-		params.Cursor = ""
-		request.Params = &params
-		seen := make(map[string]bool)
-		var result mcp.ListResourcesResult
-		for {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+		var after string
+		if params.Cursor != "" {
+			encoded, upstream, ok := strings.Cut(params.Cursor, ".")
+			last, err := base64.RawURLEncoding.DecodeString(encoded)
+			if !ok || err != nil || len(last) == 0 && upstream == "" {
+				return nil, invalidParams("invalid cursor")
 			}
-			response, err := next(ctx, method, &request)
-			if err != nil {
-				return nil, err
-			}
-			listed, ok := response.(*mcp.ListResourcesResult)
-			if !ok || listed == nil {
-				return nil, fmt.Errorf("skills: resources/list returned an invalid result")
-			}
-			if params.Cursor == "" {
-				result = *listed
-			}
-			for _, resource := range listed.Resources {
-				if resource == nil {
-					return nil, fmt.Errorf("skills: resources/list returned a nil resource")
-				}
-				// Exact registrations also take precedence over templates on reads.
-				byURI[resource.URI] = resource
-			}
-			if listed.NextCursor == "" {
-				break
-			}
-			if seen[listed.NextCursor] {
-				return nil, fmt.Errorf("skills: resources/list repeated a cursor")
-			}
-			seen[listed.NextCursor] = true
-			params.Cursor = listed.NextCursor
+			after, params.Cursor = string(last), upstream
 		}
-		catalog, err := p.catalog(ctx, catalogMetadata)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		request.Params = &params
+		response, err := next(ctx, method, &request)
 		if err != nil {
 			return nil, err
 		}
-		for _, resource := range catalog.resources {
-			if _, exists := byURI[resource.URI]; !exists {
-				byURI[resource.URI] = resource
+		listed, ok := response.(*mcp.ListResourcesResult)
+		if !ok || listed == nil {
+			return nil, fmt.Errorf("skills: resources/list returned an invalid result")
+		}
+		if listed.NextCursor != "" && listed.NextCursor == params.Cursor {
+			return nil, fmt.Errorf("skills: resources/list repeated a cursor")
+		}
+
+		// The server lists registrations in URI order. Stop at the last
+		// registration on this page so an exact match on a later page wins.
+		byURI := make(map[string]*mcp.Resource)
+		var upper string
+		for _, r := range listed.Resources {
+			if r == nil || r.URI == "" {
+				return nil, fmt.Errorf("skills: resources/list returned an invalid resource")
+			}
+			upper = max(upper, r.URI)
+			if r.URI > after {
+				byURI[r.URI] = r
 			}
 		}
-		result.Resources, result.NextCursor, err = PaginateDirectoryResources(slices.Collect(maps.Values(byURI)), cursor, p.pageSize)
+		catalog, err := p.catalog(ctx, catalogMetadata)
 		if err != nil {
-			return nil, invalidParams(err.Error())
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			slog.WarnContext(ctx, "skills: omitting unavailable catalog", "error", err)
+		} else {
+			for _, r := range catalog.resources {
+				if listed.NextCursor != "" && r.URI > upper {
+					break
+				}
+				if r.URI > after && byURI[r.URI] == nil {
+					byURI[r.URI] = r
+				}
+			}
+		}
+		result := *listed
+		result.Resources, result.NextCursor, err = PaginateDirectoryResources(slices.Collect(maps.Values(byURI)), "", p.pageSize)
+		if err != nil {
+			return nil, err
+		}
+		if result.NextCursor != "" || listed.NextCursor != "" {
+			// Advance the registered listing only once this page is exhausted.
+			upstream := listed.NextCursor
+			if result.NextCursor != "" {
+				upstream = params.Cursor
+			}
+			if len(result.Resources) > 0 {
+				after = result.Resources[len(result.Resources)-1].URI
+			}
+			result.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(after)) + "." + upstream
 		}
 		// Filesystem changes are discovered on request, without notifications.
 		// Do not inherit a TTL intended only for the registered resources.

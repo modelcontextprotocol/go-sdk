@@ -324,8 +324,10 @@ func TestDirectoryProviderHashesNestedFilesOnce(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := fsys.opens["parent/child/info.txt"]; got != 1 {
-		t.Fatalf("nested file was opened %d times, want 1", got)
+	for _, path := range []string{"parent/SKILL.md", "parent/child/SKILL.md", "parent/child/info.txt"} {
+		if got := fsys.opens[path]; got != 1 {
+			t.Errorf("%s was opened %d times, want 1", path, got)
+		}
 	}
 }
 
@@ -385,5 +387,122 @@ func TestDirectoryOptionsLimitOwnership(t *testing.T) {
 	}
 	if err := provider.AddTo(nil); err == nil {
 		t.Fatal("accepted nil server")
+	}
+}
+
+func TestHiddenFilesExcluded(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill(t, dir, "demo", "Demo.", map[string]string{
+		".env":             "secret",
+		".git/HEAD":        "ref",
+		".DS_Store":        "data",
+		"refs/.key":        "key",
+		".other/SKILL.md":  "bad",
+		"refs/visible.txt": "ok",
+	})
+	p, err := NewDirectoryProvider(dir, &DirectoryOptions{ServerOptions: &ServerOptions{Limits: Limits{MaxResourcesPerSkill: 2}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	list, err := p.ListSkills(ctx, nil)
+	if err != nil || len(list.Skills) != 1 {
+		t.Errorf("list = %v, %v", list, err)
+	} else if entries, _ := list.Skills[0].Resources.List(); len(entries) != 2 {
+		t.Errorf("manifest = %v", entries)
+	}
+	res, err := p.ListResources(ctx, nil)
+	if err != nil || len(res.Resources) != 2 {
+		t.Errorf("resources = %v, %v", res, err)
+	}
+	children, err := p.ReadDirectory(ctx, &ReadDirectoryRequest{Params: &ReadDirectoryParams{URI: "skill://demo"}})
+	if err != nil || len(children.Resources) != 2 {
+		t.Errorf("directory = %v, %v", children, err)
+	}
+	for _, name := range []string{".env", ".git/HEAD", ".DS_Store", "refs/.key", ".other/SKILL.md"} {
+		if _, err := p.ReadResource(ctx, &mcp.ReadResourceRequest{Params: &mcp.ReadResourceParams{URI: "skill://demo/" + name}}); err == nil {
+			t.Errorf("read %s", name)
+		}
+	}
+}
+
+func TestResourceTextAndBlob(t *testing.T) {
+	files := fstest.MapFS{"demo/SKILL.md": {Data: []byte("---\nname: demo\ndescription: Demo.\n---\n")}}
+	tests := []struct {
+		name, data, mime string
+		blob             bool
+	}{
+		{"refs/GUIDE.MD", "# Docs", "text/markdown", false},
+		{"scripts/run.py", "print(1)", "text/x-python", false},
+		{"scripts/run.sh", "echo ok", "application/x-sh", false},
+		{"config.yaml", "a: b", "application/yaml", false},
+		{"config.yml", "a: b", "application/yaml", false},
+		{"config.toml", "a = 1", "application/toml", false},
+		{"LICENSE", "café", "", false},
+		{"unknown", "a\x00b", "", true},
+		{"broken.md", "\xff", "text/markdown", true},
+		{"image.png", "ASCII", "image/png", true},
+	}
+	for _, tt := range tests {
+		files["demo/"+tt.name] = &fstest.MapFile{Data: []byte(tt.data)}
+	}
+	s := newDirectoryTestServer(0)
+	if err := AddFS(s, files, nil); err != nil {
+		t.Fatal(err)
+	}
+	cs := connectResourceClient(t, s)
+	for _, tt := range tests {
+		res, err := cs.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "skill://demo/" + tt.name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := res.Contents[0]
+		if got.MIMEType != tt.mime || (got.Blob != nil) != tt.blob || got.Text+string(got.Blob) != tt.data {
+			t.Errorf("%s: got %+v, want MIME %q, blob %v", tt.name, got, tt.mime, tt.blob)
+		}
+	}
+}
+
+func TestCachedReadDetectsChange(t *testing.T) {
+	files := fstest.MapFS{
+		"alpha/SKILL.md":  {Data: []byte("---\nname: alpha\ndescription: Alpha.\n---\n")},
+		"alpha/guide.txt": {Data: []byte("old")},
+	}
+	s := newDirectoryTestServer(0)
+	if err := AddFS(s, files, &DirectoryOptions{Cache: &DirectoryCacheOptions{}}); err != nil {
+		t.Fatal(err)
+	}
+	cs := connectResourceClient(t, s)
+	ctx := t.Context()
+	get := func() *Skill {
+		t.Helper()
+		r, err := Get(ctx, cs, &GetSkillParams{URI: "skill://alpha/SKILL.md"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Skill
+	}
+	params := &mcp.ReadResourceParams{URI: "skill://alpha/guide.txt"}
+	if err := VerifyResource(get(), params.URI, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	files["alpha/guide.txt"].Data = []byte("new")
+	if r, err := cs.ReadResource(ctx, params); err == nil || r != nil {
+		t.Errorf("served changed bytes: %v, %v", r, err)
+	}
+	skill := get()
+	r, err := cs.ReadResource(ctx, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyResource(skill, params.URI, []byte(r.Contents[0].Text)); err != nil {
+		t.Error(err)
+	}
+	delete(files, "alpha/guide.txt")
+	if _, err := cs.ReadResource(ctx, params); err == nil {
+		t.Error("read deleted file")
+	}
+	if entries, _ := get().Resources.List(); len(entries) != 1 {
+		t.Errorf("retained deleted file: %v", entries)
 	}
 }

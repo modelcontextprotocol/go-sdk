@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
@@ -176,7 +178,7 @@ func TestCatalogRefreshFailureRetries(t *testing.T) {
 				t.Fatal(err)
 			}
 			previous := p.cached
-			files["new/SKILL.md"] = &fstest.MapFile{Data: []byte("incomplete write")}
+			files["new/SKILL.md"] = &fstest.MapFile{Mode: os.ModeSymlink}
 			if explicit {
 				err = p.Refresh(t.Context())
 			} else {
@@ -189,7 +191,7 @@ func TestCatalogRefreshFailureRetries(t *testing.T) {
 			if _, err := p.ListResources(t.Context(), nil); err == nil {
 				t.Fatal("silently reused stale cache after a failed refresh")
 			}
-			files["new/SKILL.md"].Data = []byte("---\nname: new\ndescription: New.\n---\n")
+			files["new/SKILL.md"] = &fstest.MapFile{Data: []byte("---\nname: new\ndescription: New.\n---\n")}
 			result, err := p.ListResources(t.Context(), nil)
 			if err != nil || len(result.Resources) != 2 {
 				t.Fatalf("retry without another invalidation = %v, %v", result, err)
@@ -234,7 +236,135 @@ func TestResourceListingMiddlewareComposition(t *testing.T) {
 	handler = p.listResourcesMiddleware(func(context.Context, string, mcp.Request) (mcp.Result, error) {
 		return &mcp.ListResourcesResult{NextCursor: "loop"}, nil
 	})
-	if _, err := handler(t.Context(), "resources/list", req); err == nil {
-		t.Fatal("accepted a repeated upstream cursor")
+	result, err = handler(t.Context(), "resources/list", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params.Cursor = result.(*mcp.ListResourcesResult).NextCursor
+	if params.Cursor == "" {
+		t.Fatal("lost cursor on empty page")
+	}
+	if _, err := handler(t.Context(), "resources/list", req); err == nil || !strings.Contains(err.Error(), "repeated a cursor") {
+		t.Fatalf("repeated upstream cursor: %v", err)
+	}
+}
+
+func TestInvalidSkillIsolation(t *testing.T) {
+	for _, cache := range []*DirectoryCacheOptions{nil, {}} {
+		t.Run(fmt.Sprintf("cached=%v", cache != nil), func(t *testing.T) {
+			files := fstest.MapFS{
+				"good/SKILL.md":       {Data: []byte("---\nname: good\ndescription: Good.\n---\n")},
+				"bad/SKILL.md":        {Data: []byte("broken")},
+				"bad/key":             {Data: []byte("private")},
+				"good/child/SKILL.md": {Data: []byte("---\nname: mismatch\ndescription: Child.\n---\n")},
+				"good/child/key":      {Data: []byte("private")},
+			}
+			s := newDirectoryTestServer(0)
+			s.AddResource(&mcp.Resource{URI: "config://one", Name: "one"}, nil)
+			if err := AddFS(s, files, &DirectoryOptions{Cache: cache}); err != nil {
+				t.Fatal(err)
+			}
+			cs := connectResourceClient(t, s)
+			ctx := t.Context()
+			list, err := cs.ListResources(ctx, nil)
+			if err != nil || len(list.Resources) != 2 || list.Resources[0].URI != "config://one" || list.Resources[1].URI != "skill://good/SKILL.md" {
+				t.Errorf("resources/list = %v, %v", list, err)
+			}
+			got, err := Get(ctx, cs, &GetSkillParams{URI: "skill://good/SKILL.md"})
+			if err != nil {
+				t.Error(err)
+			} else if entries, _ := got.Skill.Resources.List(); len(entries) != 1 {
+				t.Errorf("unexpected manifest: %v", entries)
+			}
+			for _, uri := range []string{"skill://bad/key", "skill://good/child/key"} {
+				if _, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri}); err == nil {
+					t.Errorf("read %s", uri)
+				}
+			}
+		})
+	}
+}
+
+func TestResourceListCallsMiddlewareOnce(t *testing.T) {
+	for _, size := range []int{1, 2, 5} {
+		t.Run(fmt.Sprintf("size=%d", size), func(t *testing.T) {
+			server := newDirectoryTestServer(2)
+			var calls atomic.Int32
+			server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+					if method == "resources/list" {
+						calls.Add(1)
+					}
+					return next(ctx, method, req)
+				}
+			})
+			want := []string{"config://a", "config://b", "config://c", "config://d", "config://e", "config://f", "config://g"}
+			for _, uri := range want {
+				server.AddResource(&mcp.Resource{URI: uri, Name: "exact"}, nil)
+			}
+			files := fstest.MapFS{"demo/SKILL.md": {Data: []byte("---\nname: demo\ndescription: Demo.\n---\n")}}
+			if err := AddFS(server, files, &DirectoryOptions{PageSize: size}); err != nil {
+				t.Fatal(err)
+			}
+			cs := connectResourceClient(t, server)
+			check := func(want []string, skillName string) {
+				t.Helper()
+				calls.Store(0)
+				var got []string
+				params := &mcp.ListResourcesParams{}
+				for n := 1; n <= 20; n++ {
+					page, err := cs.ListResources(t.Context(), params)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(page.Resources) > size {
+						t.Fatalf("oversized page: %v", page)
+					}
+					for _, r := range page.Resources {
+						got = append(got, r.URI)
+						if r.URI == "skill://demo/SKILL.md" && r.Name != skillName {
+							t.Errorf("name = %q, want %q", r.Name, skillName)
+						}
+					}
+					if page.NextCursor == "" {
+						if !slices.Equal(got, want) {
+							t.Errorf("got %v, want %v", got, want)
+						}
+						if count := int(calls.Load()); count != n {
+							t.Errorf("%d client requests, %d middleware calls", n, count)
+						}
+						return
+					}
+					params.Cursor = page.NextCursor
+				}
+				t.Fatal("pagination did not terminate")
+			}
+			want = append(want, "skill://demo/SKILL.md")
+			check(want, "demo")
+			for _, uri := range []string{"skill://demo/SKILL.md", "z://last"} {
+				server.AddResource(&mcp.Resource{URI: uri, Name: "exact"}, nil)
+			}
+			check(append(want, "z://last"), "exact")
+			// Files before and after an exact match span server page boundaries.
+			files["demo/A"] = &fstest.MapFile{Data: []byte("a")}
+			files["demo/Z"] = &fstest.MapFile{Data: []byte("z")}
+			check(append(want[:7], "skill://demo/A", "skill://demo/SKILL.md", "skill://demo/Z", "z://last"), "exact")
+		})
+	}
+}
+
+func TestResourceListOnCatalogFailure(t *testing.T) {
+	s := newDirectoryTestServer(0)
+	s.AddResource(&mcp.Resource{URI: "config://one", Name: "one"}, nil)
+	if err := AddFS(s, fstest.MapFS{"link": {Mode: os.ModeSymlink}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cs := connectResourceClient(t, s)
+	page, err := cs.ListResources(t.Context(), nil)
+	if err != nil || len(page.Resources) != 1 || page.Resources[0].URI != "config://one" {
+		t.Fatalf("resources/list = %v, %v", page, err)
+	}
+	if _, err := ListPage(t.Context(), cs, nil, nil); err == nil {
+		t.Error("skills/list suppressed a scan error")
 	}
 }

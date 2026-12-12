@@ -1340,12 +1340,22 @@ including subdirectories with MIME type `inode/directory`, and use the same
 file metadata. Neither listing reads supporting file contents just to enumerate
 them; `skills/list` and `skills/get` also hash files to build static manifests.
 
-The helper combines all pages of the underlying resource listing with its
-current catalog, deduplicates by URI, and paginates the result using
-`DirectoryOptions.PageSize`. Exact resource registrations take precedence over
-the template, for both listing and reading. This uses existing receiving
-middleware and resource-template routing; it does not change the core SDK APIs.
-The merge costs a traversal of the underlying resource list on each request.
+The helper skips dot-prefixed files and directories, including nested ones.
+Keep other sensitive files outside the published tree. Invalid skill headers
+produce a warning and the helper excludes their files from discovery and
+direct reads. If the catalog scan fails, `resources/list` still returns
+registered resources. Skill requests report the scan error.
+
+Markdown, Python, shell, YAML and TOML files have stable MIME types. For an
+unknown type, the helper returns text if the bytes are valid UTF-8 without
+NULs. Known binary types remain blobs.
+
+Each `resources/list` request calls the underlying handler once. The helper
+merges one page of registered resources with skill files in URI order. Exact
+registrations take precedence in both listings and reads. Pages can be shorter
+than `DirectoryOptions.PageSize`. Follow `nextCursor` until it is empty.
+Receiving middleware that changes the order of resources across pages should
+be installed after the helper.
 
 Live discovery does not require `skills.DynamicResources()`: that marker means
 the server cannot provide a complete manifest with stable digests, not that its
@@ -1360,9 +1370,10 @@ These cache fields are omitted on older protocol versions by the core SDK.
 
 Set `Cache` to `&skills.DirectoryCacheOptions{}` to load the catalog on the
 first request and cache it indefinitely. Set `Preload: true` to load it while
-constructing the provider, which also makes the constructor report initial scan
-and validation errors. A positive `MaxAge` expires the cache after that
-duration; the first request after expiry rebuilds it.
+constructing the provider. The constructor reports scan and catalog validation
+errors. Individual malformed headers are skipped even during preload.
+A positive `MaxAge` expires the cache after that duration. The first request
+after expiry rebuilds it.
 
 Cached providers can also be invalidated by a clock or filesystem monitor through
 `DirectoryCacheOptions.Invalidate`. Signals are coalesced and consumed when a
@@ -1371,7 +1382,10 @@ request arrives; use a buffered channel so producers do not block. Both
 A failed rebuild retains the previous catalog but leaves it stale: requests
 retry rebuilding until successful, even if the invalidation signal has already
 been consumed. They return the scan error instead of silently serving stale
-metadata. Resource bytes are always read on demand, including in cached modes.
+metadata. Resource bytes are read on demand. If a cached file is missing or its
+SHA-256 digest has changed, the read fails and marks the catalog stale. Fetch
+the skill again before retrying the read and verify it against the new manifest.
+New files and repaired skills still require a refresh, expiry or invalidation.
 
 To rebuild before the next request, construct a provider directly and call
 `Refresh` from the application's watcher goroutine. The caller owns goroutine
