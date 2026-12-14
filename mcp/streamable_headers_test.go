@@ -1691,6 +1691,55 @@ func TestValidateParamHeaders_IntegerComparison(t *testing.T) {
 	}
 }
 
+// TestValidateParamHeaders_RepeatedArguments verifies that validation reads
+// "arguments" the way dispatch does: when the member is repeated, only the last
+// occurrence counts, so a value that appears only in an earlier occurrence
+// cannot satisfy a header.
+func TestValidateParamHeaders_RepeatedArguments(t *testing.T) {
+	tool := &Tool{
+		Name: "test",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"region": map[string]any{"type": "string", "x-mcp-header": "Region"},
+			},
+		},
+	}
+	tests := []struct {
+		name    string
+		params  string
+		wantErr bool
+	}{
+		{"single member matches", `{"name":"test","arguments":{"region":"us"}}`, false},
+		{"last member matches", `{"name":"test","arguments":{"region":"eu"},"arguments":{"region":"us"}}`, false},
+		{"last member lacks the parameter", `{"name":"test","arguments":{"region":"us"},"arguments":{}}`, true},
+		{"last member has another parameter", `{"name":"test","arguments":{"region":"us"},"arguments":{"other":"x"}}`, true},
+		{"last member has a different value", `{"name":"test","arguments":{"region":"us"},"arguments":{"region":"eu"}}`, true},
+
+		// Behavior that must not change: absent or null arguments cannot satisfy
+		// a header, and a body that does not parse or whose arguments are not an
+		// object is left to dispatch, which rejects it.
+		{"arguments absent", `{"name":"test"}`, true},
+		{"arguments null", `{"name":"test","arguments":null}`, true},
+		{"arguments not an object", `{"name":"test","arguments":[]}`, false},
+		{"params do not parse", `{"name":"test","arguments":{"region":"us"}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			header := http.Header{}
+			header.Set(paramHeaderPrefix+"Region", "us")
+			msg := &jsonrpc.Request{Method: "tools/call", Params: json.RawMessage(tt.params)}
+			err := validateParamHeaders(header, msg, tool)
+			if tt.wantErr && err == nil {
+				t.Errorf("validateParamHeaders() = nil, want error")
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("validateParamHeaders() = %v, want nil", err)
+			}
+		})
+	}
+}
+
 // TestValidateParamHeaders_NestedArguments verifies that the server-side
 // validation can look up nested arguments via the dotted path produced by
 // extractParamHeaderAnnotations.
