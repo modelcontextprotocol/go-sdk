@@ -69,6 +69,27 @@ func TestExtractName(t *testing.T) {
 			wantOK:   true,
 		},
 		{
+			name:     "tools/call with out-of-range number in arguments",
+			method:   "tools/call",
+			params:   json.RawMessage(`{"name":"calculate","arguments":{"value":1e1000}}`),
+			wantName: "calculate",
+			wantOK:   true,
+		},
+		{
+			name:     "prompts/get with non-string argument value",
+			method:   "prompts/get",
+			params:   json.RawMessage(`{"name":"code_review","arguments":{"lines":42}}`),
+			wantName: "code_review",
+			wantOK:   true,
+		},
+		{
+			name:     "resources/read with out-of-range number in _meta",
+			method:   "resources/read",
+			params:   json.RawMessage(`{"uri":"file:///info.txt","_meta":{"n":1e1000}}`),
+			wantName: "file:///info.txt",
+			wantOK:   true,
+		},
+		{
 			name:     "resource URI with special chars",
 			method:   "resources/read",
 			params:   mustMarshal(&ReadResourceParams{URI: "file:///path/to/file%20name.txt"}),
