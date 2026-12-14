@@ -810,15 +810,14 @@ func testIOConnCancelledCall(t *testing.T, version string, wrap bool) {
 
 	started := make(chan struct{})
 	cancelled := make(chan struct{})
+	release := make(chan struct{})
 	server := NewServer(testImpl, nil)
 	AddTool(server, &Tool{Name: "slow"}, func(ctx context.Context, _ *CallToolRequest, _ struct{}) (*CallToolResult, any, error) {
 		close(started)
 		<-ctx.Done()
 		close(cancelled)
+		<-release
 		return nil, nil, ctx.Err()
-	})
-	AddTool(server, &Tool{Name: "fast"}, func(context.Context, *CallToolRequest, struct{}) (*CallToolResult, any, error) {
-		return &CallToolResult{}, nil, nil
 	})
 	serverT, clientT := NewInMemoryTransports()
 	var tr Transport = &LoggingTransport{Transport: serverT, Writer: io.Discard}
@@ -835,6 +834,7 @@ func testIOConnCancelledCall(t *testing.T, version string, wrap bool) {
 		t.Fatal(err)
 	}
 	defer peer.Close()
+	defer close(release)
 
 	send := func(msg jsonrpc.Message) {
 		t.Helper()
@@ -849,8 +849,8 @@ func testIOConnCancelledCall(t *testing.T, version string, wrap bool) {
 			t.Fatalf("reading response %d: %v", id, err)
 		}
 		resp, ok := msg.(*jsonrpc.Response)
-		if !ok || resp.ID != jsonrpc2.Int64ID(id) {
-			t.Fatalf("got %+v, want response to call %d", msg, id)
+		if !ok || resp.ID != jsonrpc2.Int64ID(id) || resp.Error != nil {
+			t.Fatalf("got %+v, want result for call %d", msg, id)
 		}
 	}
 
@@ -874,13 +874,21 @@ func testIOConnCancelledCall(t *testing.T, version string, wrap bool) {
 	case <-ctx.Done():
 		t.Fatal("slow tool was not cancelled")
 	}
+	if version == protocolVersion20251125 {
+		// The server still owes a reply to the legacy call even if
+		// discovery changes the session version before the handler returns.
+		meta = newProtocolMeta("")
+		send(req(3, methodDiscover, &DiscoverParams{Meta: meta}))
+		wantResponse(3)
+	}
+	release <- struct{}{}
 	// Let the cancelled handler finish writing before making the next call.
 	synctest.Wait()
 	if version == protocolVersion20251125 {
 		wantResponse(2)
 	}
-	send(req(3, methodCallTool, &CallToolParams{Meta: meta, Name: "fast"}))
-	wantResponse(3)
+	send(req(4, methodListTools, &ListToolsParams{Meta: meta}))
+	wantResponse(4)
 }
 
 // droppingConn is a Connection that records the ids it was told will receive

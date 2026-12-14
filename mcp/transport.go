@@ -276,12 +276,13 @@ func (c *canceller) Preempt(ctx context.Context, req *jsonrpc.Request) (result a
 		if err != nil {
 			return nil, err
 		}
-		// The spec says implementations should log cancellation reasons, and
-		// the handler is the one place that can act on one, so the reason
-		// travels as the cause of the request's context rather than being
-		// dropped here.
 		c.logger.Debug("request cancelled by the peer", "id", id.Raw(), "reason", params.Reason)
-		c.conn.CancelFromPeer(id, &peerCancelledError{reason: params.Reason})
+		// A later server/discover can change the session version before
+		// the cancelled handler returns. Use the version at cancellation.
+		c.conn.CancelFromPeer(id, &peerCancelledError{
+			reason:          params.Reason,
+			protocolVersion: serverProtocolVersion(ctx),
+		})
 	}
 	return nil, jsonrpc2.ErrNotHandled
 }
@@ -291,7 +292,8 @@ func (c *canceller) Preempt(ctx context.Context, req *jsonrpc.Request) (result a
 // handler with the reason the peer gave, and it unwraps to [context.Canceled]
 // so that [errors.Is] keeps classifying the cancellation as one.
 type peerCancelledError struct {
-	reason string
+	reason          string
+	protocolVersion string
 }
 
 func (e *peerCancelledError) Error() string {
@@ -838,7 +840,8 @@ func (t *ioConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	// outgoing batches.
 	if resp, ok := msg.(*jsonrpc.Response); ok {
 		// Earlier versions still answer a call the peer cancelled.
-		if jsonrpc2.CancelledByPeer(ctx) && serverProtocolVersion(ctx) >= protocolVersion20260728 {
+		cancel, _ := jsonrpc2.PeerCancellation(ctx).(*peerCancelledError)
+		if cancel != nil && cancel.protocolVersion >= protocolVersion20260728 {
 			return nil
 		}
 		if batch, ok := t.updateBatch(resp); ok {

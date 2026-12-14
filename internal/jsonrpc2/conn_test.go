@@ -164,12 +164,17 @@ func TestCancelFromPeer(t *testing.T) {
 			w := &dropWriter{written: make(chan writtenResponse, 1)}
 			started := make(chan struct{})
 			dropsAtCancel := make(chan []ID, 1)
-			conn := NewConnection(context.Background(), ConnectionConfig{
+			// A parent writer's cancellation belongs only to its own response.
+			parent := context.WithValue(t.Context(), peerCancellationKey{}, errors.New("other call"))
+			conn := NewConnection(parent, ConnectionConfig{
 				Reader: in,
 				Writer: w,
 				Closer: in,
 				Bind: func(*Connection) Handler {
-					return HandlerFunc(func(ctx context.Context, _ *Request) (any, error) {
+					return HandlerFunc(func(ctx context.Context, req *Request) (any, error) {
+						if req.Method == "fast" {
+							return "done", nil
+						}
 						close(started)
 						<-ctx.Done()
 						dropsAtCancel <- w.drops()
@@ -184,8 +189,10 @@ func TestCancelFromPeer(t *testing.T) {
 			}
 			in.msgs <- call
 			<-started
+			var cause error
 			if fromPeer {
-				conn.CancelFromPeer(Int64ID(1), errors.New("peer asked to stop"))
+				cause = errors.New("peer asked to stop")
+				conn.CancelFromPeer(Int64ID(1), cause)
 			} else {
 				conn.Cancel(Int64ID(1))
 			}
@@ -201,12 +208,20 @@ func TestCancelFromPeer(t *testing.T) {
 			if resp.id != Int64ID(1) {
 				t.Errorf("response written for %v, want 1", resp.id)
 			}
-			if resp.cancelledByPeer != fromPeer {
-				t.Errorf("CancelledByPeer during Write = %v, want %v", resp.cancelledByPeer, fromPeer)
+			if resp.peerCancellation != cause {
+				t.Errorf("PeerCancellation during Write = %v, want %v", resp.peerCancellation, cause)
 			}
 			conn.CancelFromPeer(Int64ID(1), nil) // the call is answered: nothing to drop
 			if got := w.drops(); !slices.Equal(got, want) {
 				t.Errorf("after a late cancellation, DropResponse called for %v, want %v", got, want)
+			}
+			next, err := NewCall(call.ID, "fast", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.msgs <- next
+			if got := <-w.written; got.id != call.ID || got.peerCancellation != nil {
+				t.Errorf("response after ID reuse = %+v, want the same ID without cancellation", got)
 			}
 			if err := conn.Close(); err != nil {
 				t.Errorf("Close() = %v", err)
@@ -240,8 +255,8 @@ func (r *chanReader) Close() error {
 }
 
 type writtenResponse struct {
-	id              ID
-	cancelledByPeer bool
+	id               ID
+	peerCancellation error
 }
 
 // dropWriter is a Writer and [ResponseDropper] that reports the responses it
@@ -255,7 +270,7 @@ type dropWriter struct {
 
 func (w *dropWriter) Write(ctx context.Context, msg Message) error {
 	if resp, ok := msg.(*Response); ok {
-		w.written <- writtenResponse{resp.ID, CancelledByPeer(ctx)}
+		w.written <- writtenResponse{resp.ID, PeerCancellation(ctx)}
 	}
 	return nil
 }
