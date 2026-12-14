@@ -293,7 +293,7 @@ func TestIOConnRead(t *testing.T) {
 		input string
 		want  string
 		// protocolVersion is the version negotiated by 'initialize'; empty
-		// means no session state was pushed to the connection.
+		// means the session has no negotiated version.
 		protocolVersion string
 		// requested is the version the client asked for, which differs from
 		// protocolVersion when the server counter-offered.
@@ -364,19 +364,21 @@ func TestIOConnRead(t *testing.T) {
 				rc: io.NopCloser(strings.NewReader(tt.input)),
 			})
 			t.Cleanup(func() { tr.Close() })
+			ctx := t.Context()
 			if tt.protocolVersion != "" {
 				requested := tt.requested
 				if requested == "" {
 					requested = tt.protocolVersion
 				}
-				tr.serverSessionUpdated(ServerSessionState{
+				ss := &ServerSession{state: ServerSessionState{
 					InitializeParams: &InitializeParams{
 						ProtocolVersion: requested,
 					},
 					NegotiatedProtocolVersion: tt.protocolVersion,
-				})
+				}}
+				ctx = context.WithValue(ctx, serverVersionKey{}, ss.protocolVersion)
 			}
-			_, err := tr.Read(context.Background())
+			_, err := tr.Read(ctx)
 			if err == nil && tt.want != "" {
 				t.Errorf("ioConn.Read() got nil error but wanted %v", tt.want)
 			}
@@ -709,77 +711,31 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-// TestIOConnDropResponse checks that ioConn discards the response to a call
-// the peer cancelled on a session using protocol version 2026-07-28 or later,
-// and still sends it on earlier versions.
-func TestIOConnDropResponse(t *testing.T) {
-	tests := []struct {
-		name    string
-		version string
-		drop    bool  // whether the peer cancelled call 1
-		want    []any // the IDs of the responses on the wire, in order
-	}{
-		{"new protocol, cancelled", protocolVersion20260728, true, []any{int64(2)}},
-		{"new protocol, not cancelled", protocolVersion20260728, false, []any{int64(1), int64(2)}},
-		{"earlier protocol, cancelled", protocolVersion20251125, true, []any{int64(1), int64(2)}},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			ctx := context.Background()
-			var out bytes.Buffer
-			tr := newIOConn(rwc{
-				rc: io.NopCloser(strings.NewReader("")),
-				wc: nopCloserWriter{&out},
-			})
-			t.Cleanup(func() { tr.Close() })
-			tr.serverSessionUpdated(ServerSessionState{NegotiatedProtocolVersion: test.version})
+// opaqueTransport exposes only the public Connection methods, as a wrapper
+// outside this package might do (issue #1516).
+type opaqueTransport struct{ Transport }
 
-			if test.drop {
-				tr.DropResponse(jsonrpc2.Int64ID(1))
-			}
-			for _, id := range []int64{1, 2} {
-				if err := tr.Write(ctx, &jsonrpc.Response{ID: jsonrpc2.Int64ID(id), Result: []byte("{}")}); err != nil {
-					t.Fatalf("Write(response %d): %v", id, err)
-				}
-			}
-
-			var got []any
-			for line := range strings.Lines(out.String()) {
-				msg, err := jsonrpc2.DecodeMessage([]byte(line))
-				if err != nil {
-					t.Fatalf("decoding %q: %v", line, err)
-				}
-				got = append(got, msg.(*jsonrpc.Response).ID.Raw())
-			}
-			if fmt.Sprint(got) != fmt.Sprint(test.want) {
-				t.Errorf("responses on the wire: %v, want %v", got, test.want)
-			}
-			if len(tr.dropped) != 0 {
-				t.Errorf("after the responses were written, %d dropped IDs are still recorded", len(tr.dropped))
-			}
-		})
+func (t opaqueTransport) Connect(ctx context.Context) (Connection, error) {
+	c, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
 	}
+	return struct{ Connection }{c}, nil
 }
 
-// TestLoggingTransportServerBatchRejection verifies that wrapping a stdio-style
-// transport in a LoggingTransport (as examples/server/{everything,memory,
-// sequentialthinking} do) does not change what the server accepts: once a
-// session has negotiated 2025-06-18 or later, a JSON-RPC batch must be rejected
-// (see TestIOConnRead "batching new protocol") whether or not the connection
-// is wrapped.
-func TestLoggingTransportServerBatchRejection(t *testing.T) {
-	for _, wrap := range []bool{false, true} {
-		name := "plain"
-		if wrap {
-			name = "logging"
-		}
+// Wrapping the connection must not change which batches the server accepts.
+func TestIOConnServerBatchRejection(t *testing.T) {
+	for _, name := range []string{"plain", "logging", "opaque"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			inR, inW := io.Pipe()   // test -> server stdin
 			outR, outW := io.Pipe() // server stdout -> test
 			var tr Transport = &IOTransport{Reader: inR, Writer: outW}
-			if wrap {
+			switch name {
+			case "logging":
 				tr = &LoggingTransport{Transport: tr, Writer: io.Discard}
+			case "opaque":
+				tr = opaqueTransport{tr}
 			}
 			s := NewServer(testImpl, nil)
 			ss, err := s.Connect(ctx, tr, nil)
@@ -828,96 +784,103 @@ func TestLoggingTransportServerBatchRejection(t *testing.T) {
 	}
 }
 
-// TestIOConnCancelledCallGetsNoResponse checks end to end, over an in-memory
-// transport wrapped for logging, that on a 2026-07-28 session a call the
-// client cancels with notifications/cancelled gets no response.
-func TestIOConnCancelledCallGetsNoResponse(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// Only a peer cancellation on 2026-07-28 or later suppresses a response.
+// The following call must still get its response through either wrapper.
+func TestIOConnCancelledCall(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		version string
+		wrap    bool
+	}{
+		{"logging", protocolVersion20260728, false},
+		{"opaque", protocolVersion20260728, true},
+		{"opaque legacy", protocolVersion20251125, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testIOConnCancelledCall(t, test.version, test.wrap)
+			})
+		})
+	}
+}
+
+func testIOConnCancelledCall(t *testing.T, version string, wrap bool) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	started := make(chan struct{})
+	cancelled := make(chan struct{})
 	server := NewServer(testImpl, nil)
 	AddTool(server, &Tool{Name: "slow"}, func(ctx context.Context, _ *CallToolRequest, _ struct{}) (*CallToolResult, any, error) {
 		close(started)
 		<-ctx.Done()
+		close(cancelled)
 		return nil, nil, ctx.Err()
 	})
 	AddTool(server, &Tool{Name: "fast"}, func(context.Context, *CallToolRequest, struct{}) (*CallToolResult, any, error) {
 		return &CallToolResult{}, nil, nil
 	})
 	serverT, clientT := NewInMemoryTransports()
-	var log safeBuffer
-	ss, err := server.Connect(ctx, &LoggingTransport{Transport: serverT, Writer: &log}, nil)
+	var tr Transport = &LoggingTransport{Transport: serverT, Writer: io.Discard}
+	if wrap {
+		tr = opaqueTransport{tr}
+	}
+	ss, err := server.Connect(ctx, tr, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ss.Close()
+	peer, err := clientT.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
 
-	peer := clientT.rwc
-	received := make(chan jsonrpc.Message, 10)
-	go func() {
-		defer close(received)
-		scanner := bufio.NewScanner(peer)
-		for scanner.Scan() {
-			msg, err := jsonrpc2.DecodeMessage(scanner.Bytes())
-			if err != nil {
-				t.Errorf("decoding %q: %v", scanner.Bytes(), err)
-				return
-			}
-			received <- msg
-		}
-	}()
 	send := func(msg jsonrpc.Message) {
 		t.Helper()
-		data, err := jsonrpc2.EncodeMessage(msg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := peer.Write(append(data, '\n')); err != nil {
+		if err := peer.Write(ctx, msg); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// awaitResponse returns once the response to id arrives, and fails if a
-	// response to the cancelled call arrives first.
-	awaitResponse := func(id int64) {
+	wantResponse := func(id int64) {
 		t.Helper()
-		for {
-			select {
-			case msg := <-received:
-				resp, ok := msg.(*jsonrpc.Response)
-				if !ok {
-					continue
-				}
-				switch resp.ID.Raw() {
-				case int64(2):
-					t.Fatalf("the cancelled call got a response: %+v", resp)
-				case id:
-					return
-				}
-			case <-ctx.Done():
-				t.Fatalf("timed out waiting for the response to %d", id)
-			}
+		msg, err := peer.Read(ctx)
+		if err != nil {
+			t.Fatalf("reading response %d: %v", id, err)
+		}
+		resp, ok := msg.(*jsonrpc.Response)
+		if !ok || resp.ID != jsonrpc2.Int64ID(id) {
+			t.Fatalf("got %+v, want response to call %d", msg, id)
 		}
 	}
 
-	// A 2026-07-28 session has no initialize: each request declares the
-	// protocol version in its _meta.
-	meta := newProtocolMeta("")
-	send(req(2, "tools/call", &CallToolParams{Meta: meta, Name: "slow"}))
-	<-started
+	var meta Meta
+	if version == protocolVersion20251125 {
+		send(req(1, methodInitialize, &InitializeParams{ProtocolVersion: version, ClientInfo: testImpl}))
+		wantResponse(1)
+		send(req(0, notificationInitialized, &InitializedParams{}))
+	} else {
+		meta = newProtocolMeta("")
+	}
+	send(req(2, methodCallTool, &CallToolParams{Meta: meta, Name: "slow"}))
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("slow tool did not start")
+	}
 	send(req(0, notificationCancelled, &CancelledParams{RequestID: int64(2)}))
-
-	// The logging wrapper logs the response once ioConn has dropped it; after
-	// that, a response sent on the wire would precede the next call's.
-	for !strings.Contains(string(log.Bytes()), `write: {"jsonrpc":"2.0","id":2,`) {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for the cancelled call's handler to return; log:\n%s", log.Bytes())
-		case <-time.After(5 * time.Millisecond):
-		}
+	select {
+	case <-cancelled:
+	case <-ctx.Done():
+		t.Fatal("slow tool was not cancelled")
 	}
-	send(req(3, "tools/call", &CallToolParams{Meta: meta, Name: "fast"}))
-	awaitResponse(3)
+	// Let the cancelled handler finish writing before making the next call.
+	synctest.Wait()
+	if version == protocolVersion20251125 {
+		wantResponse(2)
+	}
+	send(req(3, methodCallTool, &CallToolParams{Meta: meta, Name: "fast"}))
+	wantResponse(3)
 }
 
 // droppingConn is a Connection that records the ids it was told will receive
@@ -971,11 +934,9 @@ func TestLoggingConnDropResponse(t *testing.T) {
 type optionalConn struct {
 	Connection
 	clientState *clientSessionState
-	serverState *ServerSessionState
 }
 
 func (c *optionalConn) clientSessionUpdated(s clientSessionState) { c.clientState = &s }
-func (c *optionalConn) serverSessionUpdated(s ServerSessionState) { c.serverState = &s }
 func (c *optionalConn) propagateCancellation() bool               { return true }
 
 // TestLoggingConnForwardsOptionalInterfaces verifies that loggingConn forwards
@@ -989,17 +950,12 @@ func TestLoggingConnForwardsOptionalInterfaces(t *testing.T) {
 	if delegate.clientState == nil || delegate.clientState.InitializeResult.ProtocolVersion != protocolVersion20251125 {
 		t.Errorf("clientSessionUpdated was not forwarded: got %+v", delegate.clientState)
 	}
-	lc.serverSessionUpdated(ServerSessionState{NegotiatedProtocolVersion: protocolVersion20251125})
-	if delegate.serverState == nil || delegate.serverState.NegotiatedProtocolVersion != protocolVersion20251125 {
-		t.Errorf("serverSessionUpdated was not forwarded: got %+v", delegate.serverState)
-	}
 	if !lc.propagateCancellation() {
 		t.Error("propagateCancellation() = false, want the delegate's true")
 	}
 
 	plain := &loggingConn{delegate: struct{ Connection }{}, w: io.Discard}
 	plain.clientSessionUpdated(clientSessionState{})
-	plain.serverSessionUpdated(ServerSessionState{})
 	if plain.propagateCancellation() {
 		t.Error("propagateCancellation() = true for a delegate without the interface, want false")
 	}
