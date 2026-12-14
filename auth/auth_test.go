@@ -74,7 +74,7 @@ func TestVerify(t *testing.T) {
 		},
 		{
 			"unknown verifier error", nil, "Bearer unknown",
-			"unknown", 500, "",
+			"Internal Server Error", 500, "",
 		},
 		{
 			"no expiration", nil, "Bearer noexp",
@@ -111,6 +111,34 @@ func TestVerify(t *testing.T) {
 					gotMsg, gotCode, gotChallenge, tt.wantMsg, tt.wantCode, tt.wantChallenge)
 			}
 		})
+	}
+}
+
+// TestRequireBearerToken_VerifierErrorNotSent verifies that a verifier error
+// other than ErrInvalidToken, ErrForbidden or ErrOAuth is not sent to the
+// client. The request is not authenticated yet, and such errors can describe
+// internal systems.
+func TestRequireBearerToken_VerifierErrorNotSent(t *testing.T) {
+	const internalDetail = "http://10.0.12.7:8443/introspect"
+	verifier := func(context.Context, string, *http.Request) (*TokenInfo, error) {
+		return nil, errors.New("introspection request to " + internalDetail + " failed: dial tcp: connection refused")
+	}
+	handler := RequireBearerToken(verifier, &RequireBearerTokenOptions{
+		ResourceMetadataURL: "https://example.com/.well-known/oauth-protected-resource",
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("handler called after a failed verification")
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "https://example.com/mcp", nil)
+	req.Header.Set("Authorization", "Bearer some-token")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	if body := rec.Body.String(); strings.Contains(body, internalDetail) {
+		t.Errorf("response body %q contains the verifier error", body)
 	}
 }
 

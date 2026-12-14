@@ -50,6 +50,10 @@ var ErrForbidden = errors.New("forbidden")
 // valid but the resource server must refuse it, or to ErrOAuth for an
 // OAuth-specific protocol error.
 // The HTTP request is provided in case verifying the token involves checking it.
+//
+// [RequireBearerToken] sends the text of an error that unwraps to
+// ErrInvalidToken, ErrForbidden or ErrOAuth to the client. Any other error
+// results in a 500 response whose body does not include the error.
 type TokenVerifier func(ctx context.Context, token string, req *http.Request) (*TokenInfo, error)
 
 // RequireBearerTokenOptions are options for [RequireBearerToken].
@@ -168,7 +172,9 @@ func verify(req *http.Request, verifier TokenVerifier, opts *RequireBearerTokenO
 		if errors.Is(err, ErrOAuth) {
 			return nil, err.Error(), http.StatusBadRequest, ""
 		}
-		return nil, err.Error(), http.StatusInternalServerError, ""
+		// The client is not authenticated, and the error may describe internal
+		// systems, such as an introspection endpoint the verifier could not reach.
+		return nil, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError, ""
 	}
 	if tokenInfo == nil {
 		return nil, "token validation failed", http.StatusInternalServerError, ""
