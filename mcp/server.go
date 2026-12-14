@@ -1845,8 +1845,12 @@ type ServerSession struct {
 
 func (ss *ServerSession) updateState(mut func(*ServerSessionState)) {
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
 	mut(&ss.state)
+	copy := ss.state
+	ss.mu.Unlock()
+	if c, ok := unwrapConn[serverConnection](ss.mcpConn); ok {
+		c.serverSessionUpdated(copy)
+	}
 }
 
 // hasInitialized reports whether the server has received the initialized

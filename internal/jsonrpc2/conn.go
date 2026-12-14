@@ -34,8 +34,9 @@ type Connection struct {
 	state   inFlightState // accessed only in updateInFlight
 	done    chan struct{} // closed (under stateMu) when state.closed is true and all goroutines have completed
 
-	writer  Writer
-	handler Handler
+	writer          Writer
+	responseDropper ResponseDropper
+	handler         Handler
 
 	onInternalError      func(error)
 	onResponseWriteError func(*Request, error)
@@ -154,10 +155,9 @@ func (s *inFlightState) shuttingDown(errClosing error) error {
 
 // incomingRequest is used to track an incoming request as it is being handled
 type incomingRequest struct {
-	*Request         // the request being processed
-	ctx              context.Context
-	cancel           context.CancelCauseFunc
-	peerCancellation error // guarded by stateMu until removed from incomingByID
+	*Request // the request being processed
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
 }
 
 // Reader abstracts the transport mechanics from the JSON RPC protocol.
@@ -184,8 +184,8 @@ type Writer interface {
 	Write(context.Context, Message) error
 }
 
-// ResponseDropper is an optional interface for a [Writer] that can drop the
-// response to a call the peer cancelled (see [Connection.CancelFromPeer]).
+// A ResponseDropper can suppress the response to a call the peer cancelled
+// (see [Connection.CancelFromPeer]).
 type ResponseDropper interface {
 	// DropResponse reports, when the cancellation arrives, that the peer
 	// cancelled the incoming call with the given ID, so its response must not
@@ -199,6 +199,7 @@ type ConnectionConfig struct {
 	Reader          Reader                    // required
 	Writer          Writer                    // required
 	Closer          io.Closer                 // required
+	ResponseDropper ResponseDropper           // optional
 	Preempter       Preempter                 // optional
 	Bind            func(*Connection) Handler // required
 	OnDone          func()                    // optional
@@ -237,6 +238,7 @@ func NewConnection(ctx context.Context, cfg ConnectionConfig) *Connection {
 		state:                inFlightState{closer: cfg.Closer},
 		done:                 make(chan struct{}),
 		writer:               cfg.Writer,
+		responseDropper:      cfg.ResponseDropper,
 		onDone:               cfg.OnDone,
 		onInternalError:      cfg.OnInternalError,
 		onResponseWriteError: cfg.OnResponseWriteError,
@@ -465,32 +467,24 @@ func (c *Connection) CancelCause(id ID, cause error) {
 }
 
 // CancelFromPeer is [Connection.CancelCause] for a cancellation the peer
-// requested, such as an MCP "notifications/cancelled". The writer can
-// retrieve the cause with [PeerCancellation] when writing the response.
+// requested, such as an MCP "notifications/cancelled". It also tells the
+// configured [ResponseDropper], if any, to drop the response.
 func (c *Connection) CancelFromPeer(id ID, cause error) {
-	if cause == nil {
-		cause = context.Canceled
-	}
 	c.cancelIncoming(id, cause, true)
 }
 
 // cancelIncoming cancels the inbound request with the given ID, recording the
-// cause, and tells the writer to drop the response if the peer asked for the
+// cause, and requests that the response be dropped if the peer asked for the
 // cancellation. A request already responded to is no longer in incomingByID,
 // so a late cancellation retracts nothing.
 func (c *Connection) cancelIncoming(id ID, cause error, fromPeer bool) {
 	var req *incomingRequest
 	c.updateInFlight(func(s *inFlightState) {
 		req = s.incomingByID[id]
-		if req != nil && fromPeer {
-			// Keep the first cause on the request itself. Its ID may be
-			// reused by the time the response reaches the writer.
-			if req.peerCancellation == nil {
-				req.peerCancellation = cause
-			}
-			if d, ok := c.writer.(ResponseDropper); ok {
-				d.DropResponse(id)
-			}
+		if req != nil && fromPeer && c.responseDropper != nil {
+			// Dropping under stateMu makes this atomic with processResult
+			// removing the request before it writes the response.
+			c.responseDropper.DropResponse(id)
 		}
 	})
 	if req != nil {
@@ -781,20 +775,8 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 	return nil
 }
 
-type peerCancellationKey struct{}
-
-// PeerCancellation returns the first peer cancellation cause for the
-// response being written, or nil for a call the peer did not cancel.
-func PeerCancellation(ctx context.Context) error {
-	cause, _ := ctx.Value(peerCancellationKey{}).(error)
-	return cause
-}
-
 func (c *Connection) writeResponse(req *incomingRequest, resp *Response) error {
-	// Set the value even when nil. A connection can be opened with a
-	// context inherited from another connection's Write.
-	ctx := context.WithValue(notDone{req.ctx}, peerCancellationKey{}, req.peerCancellation)
-	writeErr := c.write(ctx, resp)
+	writeErr := c.write(notDone{req.ctx}, resp)
 	if writeErr != nil && c.onResponseWriteError != nil {
 		c.onResponseWriteError(req.Request, writeErr)
 	}

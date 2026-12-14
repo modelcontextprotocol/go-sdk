@@ -332,12 +332,7 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 		for range 2 {
 			discRes, err := c.discover(discoverCtx, cs)
 			if err == nil {
-				cs.stateMu.Lock()
-				cs.state.InitializeResult = discRes
-				cs.stateMu.Unlock()
-				if hc, ok := cs.mcpConn.(clientConnection); ok {
-					hc.clientSessionUpdated(cs.state)
-				}
+				cs.setInitializeResult(discRes)
 				subscribeParams := &SubscriptionsListenParams{
 					Notifications: &NotificationSubscriptions{},
 				}
@@ -405,12 +400,7 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 		_ = cs.Close()
 		return nil, unsupportedProtocolVersionError{res.ProtocolVersion}
 	}
-	cs.stateMu.Lock()
-	cs.state.InitializeResult = res
-	cs.stateMu.Unlock()
-	if hc, ok := cs.mcpConn.(clientConnection); ok {
-		hc.clientSessionUpdated(cs.state)
-	}
+	cs.setInitializeResult(res)
 	req2 := &initializedClientRequest{Session: cs, Params: &InitializedParams{}}
 	if err := handleNotify(ctx, notificationInitialized, req2); err != nil {
 		_ = cs.Close()
@@ -529,6 +519,16 @@ type resourceSub struct {
 
 type clientSessionState struct {
 	InitializeResult *InitializeResult
+}
+
+func (cs *ClientSession) setInitializeResult(res *InitializeResult) {
+	cs.stateMu.Lock()
+	cs.state.InitializeResult = res
+	state := cs.state
+	cs.stateMu.Unlock()
+	if c, ok := unwrapConn[clientConnection](cs.mcpConn); ok {
+		c.clientSessionUpdated(state)
+	}
 }
 
 func (cs *ClientSession) InitializeResult() *InitializeResult {

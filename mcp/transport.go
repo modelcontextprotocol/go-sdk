@@ -70,8 +70,14 @@ type ProtocolVersionSupporter interface {
 }
 
 // A Connection is a logical bidirectional JSON-RPC connection.
-// Wrappers should forward the contexts passed to Read and Write, which
-// may carry session and request information for the underlying transport.
+//
+// A wrapper around a Connection should implement
+//
+//	Unwrap() Connection
+//
+// returning the connection it wraps. This lets the SDK notify the underlying
+// connection of session changes and cancellations. Read, Write, and Close
+// are still called on the wrapper.
 type Connection interface {
 	// Read reads the next message to process off the connection.
 	//
@@ -95,6 +101,21 @@ type Connection interface {
 	SessionID() string
 }
 
+// unwrapConn returns the first connection in the wrapper chain that implements T.
+func unwrapConn[T any](conn Connection) (T, bool) {
+	for {
+		switch c := conn.(type) {
+		case T:
+			return c, true
+		case interface{ Unwrap() Connection }:
+			conn = c.Unwrap()
+		default:
+			var zero T
+			return zero, false
+		}
+	}
+}
+
 // A ClientConnection is a [Connection] that is specific to the MCP client.
 //
 // If client connections implement this interface, they may receive information
@@ -106,6 +127,19 @@ type clientConnection interface {
 
 	// clientSessionUpdated is called whenever the client session state changes.
 	clientSessionUpdated(clientSessionState)
+}
+
+// A serverConnection is a Connection that is specific to the MCP server.
+//
+// If server connections implement this interface, they receive information
+// about changes to the server session.
+//
+// TODO: should this interface be exported?
+type serverConnection interface {
+	Connection
+
+	// serverSessionUpdated is called whenever the server session state changes.
+	serverSessionUpdated(ServerSessionState)
 }
 
 // DefaultMaxLineLength is the default maximum number of bytes buffered while
@@ -184,15 +218,6 @@ type handler interface {
 	handle(ctx context.Context, req *jsonrpc.Request) (any, error)
 }
 
-type serverVersionKey struct{}
-
-func serverProtocolVersion(ctx context.Context) string {
-	if version, ok := ctx.Value(serverVersionKey{}).(func() string); ok {
-		return version()
-	}
-	return ""
-}
-
 // connect wires a transport to a binder. logger must be non-nil; it receives
 // jsonrpc2 internal errors that would otherwise be dropped (see #218).
 func connect[H handler, State any](ctx context.Context, t Transport, b binder[H, State], s State, onClose func(), logger *slog.Logger) (H, error) {
@@ -214,18 +239,10 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 	// handler contexts when their own lifecycle IS the cancellation signal
 	// (e.g., a connection bound to a single HTTP request).
 	var propagateCancellation bool
-	if cp, ok := mcpConn.(cancellationPropagator); ok {
+	if cp, ok := unwrapConn[cancellationPropagator](mcpConn); ok {
 		propagateCancellation = cp.propagateCancellation()
 	}
-	// Bind sets h before the first read. Look up the version when needed:
-	// negotiation can finish while Read is blocked waiting for the next frame.
-	// The context reaches the transport even through a plain Connection wrapper.
-	ctx = context.WithValue(ctx, serverVersionKey{}, func() string {
-		if ss, ok := any(h).(*ServerSession); ok {
-			return ss.protocolVersion()
-		}
-		return ""
-	})
+	dropper, _ := unwrapConn[jsonrpc2.ResponseDropper](mcpConn)
 	_ = jsonrpc2.NewConnection(ctx, jsonrpc2.ConnectionConfig{
 		Reader:    mcpConn,
 		Writer:    mcpConn,
@@ -242,6 +259,7 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 			logger.Warn("failed to write response", "method", req.Method, "id", req.ID.Raw(), "error", err)
 		},
 		PropagateCancellation: propagateCancellation,
+		ResponseDropper:       dropper,
 	})
 	assert(preempter.conn != nil, "unbound preempter")
 	return h, nil
@@ -258,7 +276,9 @@ type cancellationPropagator interface {
 }
 
 // A canceller is a jsonrpc2.Preempter that cancels in-flight requests on MCP
-// cancelled notifications. The transport can then suppress the response.
+// cancelled notifications. A connection that implements
+// [jsonrpc2.ResponseDropper] can then drop the cancelled request's response,
+// as the spec requires.
 type canceller struct {
 	conn   *jsonrpc2.Connection
 	logger *slog.Logger
@@ -276,13 +296,12 @@ func (c *canceller) Preempt(ctx context.Context, req *jsonrpc.Request) (result a
 		if err != nil {
 			return nil, err
 		}
+		// The spec says implementations should log cancellation reasons, and
+		// the handler is the one place that can act on one, so the reason
+		// travels as the cause of the request's context rather than being
+		// dropped here.
 		c.logger.Debug("request cancelled by the peer", "id", id.Raw(), "reason", params.Reason)
-		// A later server/discover can change the session version before
-		// the cancelled handler returns. Use the version at cancellation.
-		c.conn.CancelFromPeer(id, &peerCancelledError{
-			reason:          params.Reason,
-			protocolVersion: serverProtocolVersion(ctx),
-		})
+		c.conn.CancelFromPeer(id, &peerCancelledError{reason: params.Reason})
 	}
 	return nil, jsonrpc2.ErrNotHandled
 }
@@ -292,8 +311,7 @@ func (c *canceller) Preempt(ctx context.Context, req *jsonrpc.Request) (result a
 // handler with the reason the peer gave, and it unwraps to [context.Canceled]
 // so that [errors.Is] keeps classifying the cancellation as one.
 type peerCancelledError struct {
-	reason          string
-	protocolVersion string
+	reason string
 }
 
 func (e *peerCancelledError) Error() string {
@@ -465,37 +483,11 @@ func (s *loggingConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	return err
 }
 
-// DropResponse implements [jsonrpc2.ResponseDropper] by forwarding to the
-// delegate: the connection asks its writer for the interface, so a wrapper
-// without it would keep the delegate from learning that a call was cancelled.
-func (s *loggingConn) DropResponse(id jsonrpc.ID) {
-	if dropper, ok := s.delegate.(jsonrpc2.ResponseDropper); ok {
-		dropper.DropResponse(id)
-	}
-}
-
 func (s *loggingConn) Close() error {
 	return s.delegate.Close()
 }
 
-// Forward optional connection interfaces so that logging does not change
-// the delegate's behavior.
-var (
-	_ clientConnection         = (*loggingConn)(nil)
-	_ cancellationPropagator   = (*loggingConn)(nil)
-	_ jsonrpc2.ResponseDropper = (*loggingConn)(nil)
-)
-
-func (s *loggingConn) clientSessionUpdated(state clientSessionState) {
-	if c, ok := s.delegate.(clientConnection); ok {
-		c.clientSessionUpdated(state)
-	}
-}
-
-func (s *loggingConn) propagateCancellation() bool {
-	cp, ok := s.delegate.(cancellationPropagator)
-	return ok && cp.propagateCancellation()
-}
+func (s *loggingConn) Unwrap() Connection { return s.delegate }
 
 // A rwc binds an io.ReadCloser and io.WriteCloser together to create an
 // io.ReadWriteCloser.
@@ -531,6 +523,16 @@ func (r rwc) Close() error {
 //
 // See [msgBatch] for more discussion of message batching.
 type ioConn struct {
+	// protocolVersion is the negotiated version of the protocol,
+	// set during session initialization.
+	// Since writes may be concurrent to reads, we need to guard this with a mutex.
+	//
+	// dropped holds the incoming calls the peer cancelled, whose responses
+	// Write discards (see [ioConn.DropResponse]). It is guarded by sessionMu too.
+	sessionMu       sync.Mutex
+	protocolVersion string
+	dropped         map[jsonrpc2.ID]bool // lazily allocated
+
 	// writeMu is a 1-element semaphore guarding Write, which must be
 	// concurrency safe. Send to it to lock and receive from it to unlock.
 	// Unlike a sync.Mutex, waiting for it can stop when the context is done.
@@ -668,6 +670,19 @@ func (r *frameLimitReader) beginFrame(offset int64) { r.start = offset }
 
 func (c *ioConn) SessionID() string { return "" }
 
+func (c *ioConn) serverSessionUpdated(state ServerSessionState) {
+	protocolVersion := state.NegotiatedProtocolVersion
+	if protocolVersion == "" {
+		// 2025-03-26 is used, because it's the last spec version
+		// where specifying the protocol version in the HTTP header
+		// was not required.
+		protocolVersion = protocolVersion20250326
+	}
+	c.sessionMu.Lock()
+	c.protocolVersion = protocolVersion
+	c.sessionMu.Unlock()
+}
+
 // addBatch records a msgBatch for an incoming batch payload.
 // It returns an error if batch is malformed, containing previously seen IDs.
 //
@@ -687,6 +702,31 @@ func (t *ioConn) addBatch(batch *msgBatch) error {
 		t.batches[id] = batch
 	}
 	return nil
+}
+
+// DropResponse implements [jsonrpc2.ResponseDropper]: on a session using
+// protocol version 2026-07-28 or later, Write discards the response to the
+// cancelled call. Sessions on earlier versions keep answering it.
+func (t *ioConn) DropResponse(id jsonrpc.ID) {
+	t.sessionMu.Lock()
+	defer t.sessionMu.Unlock()
+	if t.protocolVersion < protocolVersion20260728 {
+		return
+	}
+	if t.dropped == nil {
+		t.dropped = make(map[jsonrpc2.ID]bool)
+	}
+	t.dropped[id] = true
+}
+
+// takeDropped reports whether the response to the call with the given ID is
+// to be discarded (see [ioConn.DropResponse]), and forgets the call.
+func (t *ioConn) takeDropped(id jsonrpc.ID) bool {
+	t.sessionMu.Lock()
+	defer t.sessionMu.Unlock()
+	dropped := t.dropped[id]
+	delete(t.dropped, id)
+	return dropped
 }
 
 // updateBatch records a response in the message batch tracking the
@@ -766,10 +806,17 @@ func (t *ioConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	var protocolVersion string
+	t.sessionMu.Lock()
+	protocolVersion = t.protocolVersion
+	t.sessionMu.Unlock()
+	if batch && protocolVersion >= protocolVersion20250618 {
+		return nil, fmt.Errorf("JSON-RPC batching is not supported in %s and later (request version: %s)", protocolVersion20250618, protocolVersion)
+	}
+
+	t.queue = msgs[1:]
+
 	if batch {
-		if version := serverProtocolVersion(ctx); version >= protocolVersion20250618 {
-			return nil, fmt.Errorf("JSON-RPC batching is not supported in %s and later (request version: %s)", protocolVersion20250618, version)
-		}
 		var respBatch *msgBatch // track incoming requests in the batch
 		for _, msg := range msgs {
 			if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() {
@@ -792,7 +839,6 @@ func (t *ioConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 			}
 		}
 	}
-	t.queue = msgs[1:]
 	return msgs[0], err
 }
 
@@ -839,9 +885,7 @@ func (t *ioConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	// want to collect it into a batch before sending, if we're configured to use
 	// outgoing batches.
 	if resp, ok := msg.(*jsonrpc.Response); ok {
-		// Earlier versions still answer a call the peer cancelled.
-		cancel, _ := jsonrpc2.PeerCancellation(ctx).(*peerCancelledError)
-		if cancel != nil && cancel.protocolVersion >= protocolVersion20260728 {
+		if t.takeDropped(resp.ID) {
 			return nil
 		}
 		if batch, ok := t.updateBatch(resp); ok {
