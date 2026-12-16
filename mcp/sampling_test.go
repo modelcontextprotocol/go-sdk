@@ -10,10 +10,13 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/modelcontextprotocol/go-sdk/internal/jsonrpc2"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
 func TestSamplingWithTools_ToolUse(t *testing.T) {
@@ -464,5 +467,68 @@ func TestClientCapabilities_CloneSampling(t *testing.T) {
 	cloned.Sampling.Tools = nil
 	if caps.Sampling.Tools == nil {
 		t.Error("modifying cloned Sampling.Tools should not affect original")
+	}
+}
+
+// TestCreateMessage_NilMessage verifies that a sampling request with a null
+// message fails with invalid params when the client only has a
+// CreateMessageHandler, rather than panicking while downconverting it.
+func TestCreateMessage_NilMessage(t *testing.T) {
+	handlerCalled := false
+	opts := &ClientOptions{
+		CreateMessageHandler: func(context.Context, *CreateMessageRequest) (*CreateMessageResult, error) {
+			handlerCalled = true
+			return &CreateMessageResult{Model: "m", Role: "assistant", Content: &TextContent{Text: "ok"}}, nil
+		},
+	}
+	params := &CreateMessageWithToolsParams{MaxTokens: 1, Messages: []*SamplingMessageV2{nil}}
+	baseParams := &CreateMessageParams{MaxTokens: 1, Messages: []*SamplingMessage{nil}}
+
+	t.Run("error code", func(t *testing.T) {
+		_, err := NewClient(testImpl, opts).createMessage(t.Context(), &CreateMessageWithToolsRequest{Params: params})
+		if code := errorCode(err); code != jsonrpc.CodeInvalidParams {
+			t.Errorf("got error %v (code %d), want code %d", err, code, jsonrpc.CodeInvalidParams)
+		}
+		if !errors.Is(err, jsonrpc2.ErrInvalidParams) {
+			t.Errorf("got error %v, want it to wrap jsonrpc2.ErrInvalidParams", err)
+		}
+	})
+	connections := []struct {
+		version string
+		connect func(*testing.T, *Server, *ClientOptions) *ClientSession
+	}{
+		{protocolVersion20260728, mustConnect},
+		{protocolVersion20251125, mustConnectOldProtocol},
+	}
+	inputs := []struct {
+		name  string
+		input InputRequest
+	}{
+		{"CreateMessageWithToolsParams", params},
+		{"CreateMessageParams", baseParams},
+	}
+	for _, in := range inputs {
+		for _, conn := range connections {
+			t.Run(in.name+" "+conn.version, func(t *testing.T) {
+				srv := NewServer(testImpl, nil)
+				AddTool(srv, &Tool{Name: "ask"}, func(ctx context.Context, req *CallToolRequest, _ struct{}) (*CallToolResult, any, error) {
+					return &CallToolResult{InputRequests: InputRequestMap{"q": in.input}}, nil, nil
+				})
+				cs := conn.connect(t, srv, opts)
+				res, err := cs.CallTool(t.Context(), &CallToolParams{Name: "ask"})
+				if err == nil {
+					t.Fatalf("CallTool succeeded with %+v, want an error", res)
+				}
+				if want := "null message"; !strings.Contains(err.Error(), want) {
+					t.Errorf("CallTool error = %v, want it to mention %q", err, want)
+				}
+				if code := errorCode(err); code != jsonrpc.CodeInvalidParams {
+					t.Errorf("CallTool error = %v (code %d), want code %d", err, code, jsonrpc.CodeInvalidParams)
+				}
+			})
+		}
+	}
+	if handlerCalled {
+		t.Error("CreateMessageHandler was called for a request with a null message")
 	}
 }

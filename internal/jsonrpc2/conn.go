@@ -541,6 +541,9 @@ func (c *Connection) Close() error {
 // readIncoming collects inbound messages from the reader and delivers them, either responding
 // to outgoing calls or feeding requests to the queue.
 func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter Preempter) {
+	// Incoming requests, notifications included, are derived from reqCtx so
+	// that they can all be cancelled when the reader stops.
+	reqCtx, cancelRequests := context.WithCancelCause(ctx)
 	var err error
 	for {
 		var msg Message
@@ -551,7 +554,7 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 
 		switch msg := msg.(type) {
 		case *Request:
-			c.acceptRequest(ctx, msg, preempter)
+			c.acceptRequest(reqCtx, msg, preempter)
 
 		case *Response:
 			c.updateInFlight(func(s *inFlightState) {
@@ -584,9 +587,7 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 		// response either, so parked handlers have nothing useful left to do.
 		// The cause is the read error, typically io.EOF from the peer
 		// disconnecting.
-		for _, r := range s.incomingByID {
-			r.cancel(err)
-		}
+		cancelRequests(err)
 	})
 }
 
@@ -605,13 +606,14 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 	// If the request is a call, add it to the incoming map so it can be
 	// cancelled (or responded) by ID.
 	var err error
+	var duplicateID bool
 	c.updateInFlight(func(s *inFlightState) {
 		s.incoming++
 
 		if req.IsCall() {
 			if s.incomingByID[req.ID] != nil {
-				err = fmt.Errorf("%w: request ID %v already in use", ErrInvalidRequest, req.ID)
-				req.ID = ID{} // Don't misattribute this error to the existing request.
+				err = fmt.Errorf("%w: request ID %v already in use", ErrInvalidRequest, req.ID.Raw())
+				duplicateID = true
 				return
 			}
 
@@ -627,6 +629,11 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 			err = s.shuttingDown(ErrConnClosing)
 		}
 	})
+	if duplicateID {
+		c.writeResponse(req, &Response{Error: err})
+		c.finishIncoming(req)
+		return
+	}
 	if err != nil {
 		c.processResult("acceptRequest", req, nil, err)
 		return
@@ -696,11 +703,12 @@ func (c *Connection) handleAsync() {
 			return
 		}
 
-		// Only deliver to the Handler if not already canceled. If the request
-		// was canceled with a cause (e.g. a write failure cancels every
+		// Only deliver a call to the Handler if not already canceled. If the
+		// request was canceled with a cause (e.g. a write failure cancels every
 		// in-flight request), report that cause rather than the bare
-		// context.Canceled.
-		if err := req.ctx.Err(); err != nil {
+		// context.Canceled. A notification already read is still delivered,
+		// with its canceled context, since it needs no response.
+		if err := req.ctx.Err(); err != nil && req.IsCall() {
 			if cause := context.Cause(req.ctx); cause != nil {
 				err = cause
 			}
@@ -747,10 +755,7 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 		c.updateInFlight(func(s *inFlightState) {
 			delete(s.incomingByID, req.ID)
 		})
-		writeErr := c.write(notDone{req.ctx}, response)
-		if writeErr != nil && c.onResponseWriteError != nil {
-			c.onResponseWriteError(req.Request, writeErr)
-		}
+		writeErr := c.writeResponse(req, response)
 		if err == nil {
 			err = writeErr
 		}
@@ -766,15 +771,27 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 		// (Is this the right label to attach to the log?)
 	}
 
-	// Cancel the request to free any associated resources.
+	c.finishIncoming(req)
+	return nil
+}
+
+func (c *Connection) writeResponse(req *incomingRequest, resp *Response) error {
+	writeErr := c.write(notDone{req.ctx}, resp)
+	if writeErr != nil && c.onResponseWriteError != nil {
+		c.onResponseWriteError(req.Request, writeErr)
+	}
+	return writeErr
+}
+
+// finishIncoming cancels the request to free any associated resources.
+func (c *Connection) finishIncoming(req *incomingRequest) {
 	req.cancel(nil)
 	c.updateInFlight(func(s *inFlightState) {
 		if s.incoming == 0 {
-			panic("jsonrpc2: processResult called when incoming count is already zero")
+			panic("jsonrpc2: finishIncoming called when incoming count is already zero")
 		}
 		s.incoming--
 	})
-	return nil
 }
 
 // write is used by all things that write outgoing messages, including replies.

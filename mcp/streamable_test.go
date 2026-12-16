@@ -2342,6 +2342,334 @@ func TestStreamableParamHeaderWithPointerField(t *testing.T) {
 	}
 }
 
+// TestStreamableParamHeaderRepeatedArguments verifies, through the full
+// Streamable HTTP handler, that Mcp-Param-* validation and tool dispatch agree
+// on which "arguments" member of a tools/call request counts when the member is
+// repeated: the last one, which is the one dispatch reads (CallToolParamsRaw
+// keeps the last member of a repeated "arguments" key). A request
+// whose header only matches an earlier, discarded member must be rejected
+// before the tool runs, and a request whose last member matches must run the
+// tool with that member's value.
+func TestStreamableParamHeaderRepeatedArguments(t *testing.T) {
+	type input struct {
+		Region string `json:"region,omitempty"`
+	}
+	schema, err := jsonschema.For[input](nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema.Properties["region"].Extra = map[string]any{"x-mcp-header": "Region"}
+
+	// The handler records every invocation and the value it received.
+	var mu sync.Mutex
+	var got []string
+	server := NewServer(&Implementation{Name: "testServer", Version: "v1.0.0"}, nil)
+	AddTool(server, &Tool{Name: "deploy", InputSchema: schema},
+		func(ctx context.Context, req *CallToolRequest, in input) (*CallToolResult, any, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, in.Region)
+			return &CallToolResult{}, nil, nil
+		})
+
+	handler := NewStreamableHTTPHandler(func(req *http.Request) *Server { return server }, &StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
+	defer handler.closeAll()
+	httpServer := httptest.NewServer(mustNotPanic(t, handler))
+	defer httpServer.Close()
+
+	meta, err := json.Marshal(Meta{
+		MetaKeyProtocolVersion:    minVersionForStandardHeaders,
+		MetaKeyClientInfo:         map[string]any{"name": "testClient", "version": "v1.0.0"},
+		MetaKeyClientCapabilities: map[string]any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// post sends a tools/call whose params carry the given raw members after the
+	// tool name, with Mcp-Param-Region set to header, and reports the HTTP
+	// status, the JSON-RPC error code (0 if none), and the values the tool
+	// handler received because of this request.
+	nextID := 0
+	post := func(t *testing.T, header, members string) (status int, code int64, calls []string) {
+		t.Helper()
+		nextID++
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"_meta":%s,"name":"deploy"%s}}`, nextID, meta, members)
+		httpReq, err := http.NewRequest(http.MethodPost, httpServer.URL, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "application/json, text/event-stream")
+		httpReq.Header.Set(protocolVersionHeader, minVersionForStandardHeaders)
+		httpReq.Header.Set(methodHeader, "tools/call")
+		httpReq.Header.Set(nameHeader, "deploy")
+		httpReq.Header.Set(paramHeaderPrefix+"Region", header)
+
+		mu.Lock()
+		before := len(got)
+		mu.Unlock()
+		res, err := http.DefaultClient.Do(httpReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg struct {
+			Error *struct {
+				Code int64 `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			t.Fatalf("unmarshal response: %v\nbody: %s", err, raw)
+		}
+		if msg.Error != nil {
+			code = msg.Error.Code
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return res.StatusCode, code, slices.Clone(got[before:])
+	}
+
+	// The cases run in order against one server. The last case is a control
+	// that must succeed after rejected requests, so a rejection leaves no state
+	// behind.
+	tests := []struct {
+		name       string
+		header     string
+		members    string // raw JSON members appended to params
+		wantReject bool
+		wantRegion string // value the handler must receive when not rejected
+	}{
+		{
+			name:       "single arguments, matching header",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"}`,
+			wantRegion: "us",
+		},
+		{
+			name:       "single arguments, different header",
+			header:     "us",
+			members:    `,"arguments":{"region":"eu"}`,
+			wantReject: true,
+		},
+		{
+			// The case from the issue: the header matches an earlier member
+			// that dispatch discards, and the last member has no region.
+			name:       "repeated arguments, last member omits the parameter",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"},"arguments":{}`,
+			wantReject: true,
+		},
+		{
+			name:       "repeated arguments, last member has another value",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"},"arguments":{"region":"eu"}`,
+			wantReject: true,
+		},
+		{
+			name:       "repeated arguments, last member matches",
+			header:     "us",
+			members:    `,"arguments":{"region":"eu"},"arguments":{"region":"us"}`,
+			wantRegion: "us",
+		},
+		{
+			name:       "repeated arguments after another member, last member omits the parameter",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"},"extra":1,"arguments":{}`,
+			wantReject: true,
+		},
+		{
+			name:       "control after rejected requests",
+			header:     "us",
+			members:    `,"arguments":{"region":"us"}`,
+			wantRegion: "us",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status, code, calls := post(t, tt.header, tt.members)
+			if tt.wantReject {
+				if status != http.StatusBadRequest || code != CodeHeaderMismatch {
+					t.Errorf("status = %d, JSON-RPC error code = %d, want %d and %d", status, code, http.StatusBadRequest, CodeHeaderMismatch)
+				}
+				if len(calls) != 0 {
+					t.Errorf("tool handler ran with region %q despite the header mismatch", calls)
+				}
+				return
+			}
+			if status != http.StatusOK || code != 0 {
+				t.Errorf("status = %d, JSON-RPC error code = %d, want %d and no error", status, code, http.StatusOK)
+			}
+			if diff := cmp.Diff([]string{tt.wantRegion}, calls); diff != "" {
+				t.Errorf("tool handler calls (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestStreamableMcpNameHeaderExtraction(t *testing.T) {
+	server := NewServer(&Implementation{Name: "testServer", Version: "v1.0.0"}, nil)
+	server.AddTool(
+		&Tool{Name: "echo", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		func(ctx context.Context, req *CallToolRequest) (*CallToolResult, error) {
+			return &CallToolResult{
+				Content: []Content{&TextContent{Text: string(req.Params.Arguments)}},
+			}, nil
+		})
+	server.AddPrompt(
+		&Prompt{Name: "code_review"},
+		func(ctx context.Context, req *GetPromptRequest) (*GetPromptResult, error) {
+			return &GetPromptResult{}, nil
+		})
+	server.AddResource(
+		&Resource{URI: "file:///info.txt", Name: "info"},
+		func(ctx context.Context, req *ReadResourceRequest) (*ReadResourceResult, error) {
+			return &ReadResourceResult{
+				Contents: []*ResourceContents{{URI: req.Params.URI, Text: "ok"}},
+			}, nil
+		})
+
+	handler := NewStreamableHTTPHandler(func(req *http.Request) *Server { return server }, &StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
+	defer handler.closeAll()
+	httpServer := httptest.NewServer(mustNotPanic(t, handler))
+	defer httpServer.Close()
+
+	t.Run("client tools/call with out-of-range number", func(t *testing.T) {
+		ctx := t.Context()
+		cs, err := NewClient(&Implementation{Name: "testClient", Version: "v1.0.0"}, nil).
+			Connect(ctx, &StreamableClientTransport{Endpoint: httpServer.URL}, &ClientSessionOptions{
+				ProtocolVersion: minVersionForStandardHeaders,
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cs.Close()
+
+		const wantArgs = `{"n":1e1000}`
+		res, err := cs.CallTool(ctx, &CallToolParams{
+			Name:      "echo",
+			Arguments: json.RawMessage(wantArgs),
+		})
+		if err != nil {
+			t.Fatalf("CallTool failed: %v", err)
+		}
+		if len(res.Content) != 1 {
+			t.Fatalf("len(res.Content) = %d, want 1", len(res.Content))
+		}
+		tc, ok := res.Content[0].(*TextContent)
+		if !ok || tc.Text != wantArgs {
+			t.Errorf("tool output = %#v, want TextContent %q", res.Content[0], wantArgs)
+		}
+	})
+
+	meta, err := json.Marshal(Meta{
+		MetaKeyProtocolVersion:    minVersionForStandardHeaders,
+		MetaKeyClientInfo:         map[string]any{"name": "testClient", "version": "v1.0.0"},
+		MetaKeyClientCapabilities: map[string]any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name          string
+		method        string
+		mcpName       string
+		paramsMembers string
+		wantStatus    int
+		wantErrCode   int64
+		wantToolText  string
+	}{
+		{
+			name:          "tools/call with out-of-range number in arguments",
+			method:        "tools/call",
+			mcpName:       "echo",
+			paramsMembers: `,"name":"echo","arguments":{"n":1e1000}`,
+			wantStatus:    http.StatusOK,
+			wantToolText:  `{"n":1e1000}`,
+		},
+		{
+			name:          "prompts/get with non-string argument value",
+			method:        "prompts/get",
+			mcpName:       "code_review",
+			paramsMembers: `,"name":"code_review","arguments":{"lines":42}`,
+			wantStatus:    http.StatusBadRequest,
+			wantErrCode:   jsonrpc.CodeInvalidParams,
+		},
+		{
+			name:          "resources/read with non-string requestState",
+			method:        "resources/read",
+			mcpName:       "file:///info.txt",
+			paramsMembers: `,"uri":"file:///info.txt","requestState":123`,
+			wantStatus:    http.StatusBadRequest,
+			wantErrCode:   jsonrpc.CodeInvalidParams,
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":%q,"params":{"_meta":%s%s}}`, i+1, tt.method, meta, tt.paramsMembers)
+			httpReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, httpServer.URL, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Accept", "application/json, text/event-stream")
+			httpReq.Header.Set(protocolVersionHeader, minVersionForStandardHeaders)
+			httpReq.Header.Set(methodHeader, tt.method)
+			httpReq.Header.Set(nameHeader, tt.mcpName)
+
+			res, err := http.DefaultClient.Do(httpReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			raw, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d\nbody: %s", res.StatusCode, tt.wantStatus, raw)
+			}
+
+			var msg struct {
+				Result *CallToolResult `json:"result"`
+				Error  *jsonrpc.Error  `json:"error"`
+			}
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				t.Fatalf("unmarshal response: %v\nbody: %s", err, raw)
+			}
+
+			var gotCode int64
+			if msg.Error != nil {
+				gotCode = msg.Error.Code
+			}
+			if gotCode != tt.wantErrCode {
+				t.Fatalf("JSON-RPC error code = %d (err=%v), want %d", gotCode, msg.Error, tt.wantErrCode)
+			}
+			if tt.wantToolText != "" {
+				if msg.Result == nil || len(msg.Result.Content) != 1 {
+					t.Fatalf("result = %#v, want 1 content item", msg.Result)
+				}
+				tc, ok := msg.Result.Content[0].(*TextContent)
+				if !ok || tc.Text != tt.wantToolText {
+					t.Errorf("tool output = %#v, want TextContent %q", msg.Result.Content[0], tt.wantToolText)
+				}
+			}
+		})
+	}
+}
+
 // TestStreamableMcpHeaderVersionGating verifies that header validation
 // is skipped for protocol versions older than minVersionForStandardHeaders.
 func TestStreamableMcpHeaderVersionGating(t *testing.T) {
@@ -4014,6 +4342,180 @@ func TestStreamableStateful_RejectsNewProtocol_LegacyPlainText(t *testing.T) {
 	}
 }
 
+// TestStreamableStateful_LegacyMetaProtocolVersion verifies that a stateful
+// HTTP handler does not misclassify requests carrying a supported legacy
+// protocol version in _meta["io.modelcontextprotocol/protocolVersion"] as
+// modern SEP-2575 requests, and reports the declared _meta version (not the
+// missing-header 2025-03-26 fallback) when rejecting modern or unknown _meta
+// versions.
+func TestStreamableStateful_LegacyMetaProtocolVersion(t *testing.T) {
+	server := NewServer(testImpl, nil)
+	AddTool(server, &Tool{Name: "noop"},
+		func(ctx context.Context, req *CallToolRequest, args struct{}) (*CallToolResult, any, error) {
+			return &CallToolResult{Content: []Content{&TextContent{Text: "ok"}}}, nil, nil
+		})
+	handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{
+		JSONResponse: true,
+	})
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+
+	post := func(t *testing.T, sessionID, headerVersion string, payload any) (int, []byte, http.Header) {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, httpServer.URL, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if sessionID != "" {
+			req.Header.Set(sessionIDHeader, sessionID)
+		}
+		if headerVersion != "" {
+			req.Header.Set(protocolVersionHeader, headerVersion)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		respBody, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, respBody, resp.Header
+	}
+
+	// Initialize a legacy 2025-11-25 session.
+	status, respBody, hdr := post(t, "", "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  methodInitialize,
+		"params": map[string]any{
+			"protocolVersion": protocolVersion20251125,
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "test", "version": "1.0"},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("initialize status = %d, want 200; body = %s", status, respBody)
+	}
+	sessionID := hdr.Get(sessionIDHeader)
+	if sessionID == "" {
+		t.Fatalf("initialize response missing %s header", sessionIDHeader)
+	}
+
+	t.Run("notification with legacy meta", func(t *testing.T) {
+		status, respBody, _ := post(t, sessionID, protocolVersion20251125, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  notificationInitialized,
+			"params": map[string]any{
+				"_meta": map[string]any{
+					MetaKeyProtocolVersion: protocolVersion20251125,
+				},
+			},
+		})
+		if status != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202; body = %s", status, respBody)
+		}
+	})
+
+	for _, tc := range []struct {
+		name          string
+		headerVersion string
+		metaVersion   string
+	}{
+		{"matching legacy header and meta", protocolVersion20251125, protocolVersion20251125},
+		{"absent header with legacy meta", "", protocolVersion20251125},
+		{"absent header with 2024-11-05 meta", "", protocolVersion20241105},
+	} {
+		t.Run("call/"+tc.name, func(t *testing.T) {
+			status, respBody, _ := post(t, sessionID, tc.headerVersion, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      2,
+				"method":  methodListTools,
+				"params": map[string]any{
+					"_meta": map[string]any{
+						MetaKeyProtocolVersion: tc.metaVersion,
+					},
+				},
+			})
+			if status != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body = %s", status, respBody)
+			}
+			msg, err := jsonrpc.DecodeMessage(respBody)
+			if err != nil {
+				t.Fatalf("decoding response: %v; body = %s", err, respBody)
+			}
+			jresp, ok := msg.(*jsonrpc.Response)
+			if !ok || jresp.Error != nil {
+				t.Fatalf("unexpected response: %s", respBody)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name          string
+		headerVersion string
+		metaVersion   string
+		wantCode      int64
+		wantRequested string
+		wantMsgSubstr string
+	}{
+		{"modern meta without header", "", protocolVersion20260728, CodeUnsupportedProtocolVersion, protocolVersion20260728, "stateful"},
+		{"modern meta with legacy header", protocolVersion20251125, protocolVersion20260728, CodeUnsupportedProtocolVersion, protocolVersion20260728, "stateful"},
+		{"unknown meta with legacy header", protocolVersion20251125, "1900-01-01", CodeUnsupportedProtocolVersion, "1900-01-01", ""},
+	} {
+		t.Run("rejected/"+tc.name, func(t *testing.T) {
+			status, respBody, _ := post(t, sessionID, tc.headerVersion, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      3,
+				"method":  methodListTools,
+				"params": map[string]any{
+					"_meta": map[string]any{
+						MetaKeyProtocolVersion:    tc.metaVersion,
+						MetaKeyClientCapabilities: map[string]any{},
+					},
+				},
+			})
+			if status != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body = %s", status, respBody)
+			}
+			msg, err := jsonrpc.DecodeMessage(respBody)
+			if err != nil {
+				t.Fatalf("decoding response: %v; body = %s", err, respBody)
+			}
+			jresp, ok := msg.(*jsonrpc.Response)
+			if !ok || jresp.Error == nil {
+				t.Fatalf("response is not a JSON-RPC error: %s", respBody)
+			}
+			var jerr *jsonrpc.Error
+			if !errors.As(jresp.Error, &jerr) || jerr.Code != tc.wantCode {
+				t.Fatalf("error = %v, want code %d", jresp.Error, tc.wantCode)
+			}
+			if tc.wantMsgSubstr != "" && !strings.Contains(jerr.Message, tc.wantMsgSubstr) {
+				t.Errorf("error message = %q, want substring %q", jerr.Message, tc.wantMsgSubstr)
+			}
+			if tc.wantRequested != "" {
+				var data UnsupportedProtocolVersionData
+				if err := json.Unmarshal(jerr.Data, &data); err != nil {
+					t.Fatalf("decoding error data: %v; data = %s", err, jerr.Data)
+				}
+				if data.Requested != tc.wantRequested {
+					t.Errorf("data.Requested = %q, want %q", data.Requested, tc.wantRequested)
+				}
+				if slices.Contains(data.Supported, data.Requested) {
+					t.Errorf("data.Requested %q must not appear in data.Supported %v", data.Requested, data.Supported)
+				}
+				if slices.Contains(data.Supported, protocolVersion20260728) {
+					t.Errorf("stateful server advertised %q in data.Supported %v", protocolVersion20260728, data.Supported)
+				}
+			}
+		})
+	}
+}
+
 // TestCallCancellation_FastReturn verifies that a cancelled tool call
 // returns as soon as its context is cancelled, even when the peer is slow
 // to accept the follow-up notifications/cancelled POST.
@@ -5214,6 +5716,159 @@ func TestStreamableSupportedProtocolVersions_Header(t *testing.T) {
 			t.Errorf("status = %d, want %d; body = %s", resp.StatusCode, http.StatusBadRequest, body)
 		}
 	})
+}
+
+// TestStreamableStateless_UnsupportedProtocolVersion verifies that a stateless
+// server supporting 2026-07-28 rejects an unsupported protocol version with
+// [CodeUnsupportedProtocolVersion], whichever side of 2026-07-28 the version
+// sorts on and whether or not the request names it in _meta, and that
+// MCPGODEBUG=plaintextversionrejection=1 restores the plain-text 400 for
+// versions below 2026-07-28.
+func TestStreamableStateless_UnsupportedProtocolVersion(t *testing.T) {
+	for _, srv := range []struct {
+		name     string
+		versions []string
+	}{
+		{name: "modern only", versions: []string{protocolVersion20260728}},
+		{name: "dual era", versions: []string{protocolVersion20260728, protocolVersion20251125}},
+	} {
+		t.Run(srv.name, func(t *testing.T) {
+			server := NewServer(testImpl, &ServerOptions{SupportedProtocolVersions: srv.versions})
+			handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{
+				Stateless:    true,
+				JSONResponse: true,
+			})
+			defer handler.closeAll()
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+
+			for _, test := range []struct {
+				name       string
+				version    string
+				meta       map[string]any
+				plainText  bool // with plaintextversionrejection=1: a plain-text 400
+				wantStatus int
+			}{
+				{
+					name:       "unknown version below 2026-07-28",
+					version:    "1900-01-01",
+					meta:       map[string]any{MetaKeyProtocolVersion: "1900-01-01", MetaKeyClientCapabilities: map[string]any{}},
+					wantStatus: http.StatusBadRequest,
+				},
+				{
+					name:       "unknown version above 2026-07-28",
+					version:    "2099-01-01",
+					meta:       map[string]any{MetaKeyProtocolVersion: "2099-01-01", MetaKeyClientCapabilities: map[string]any{}},
+					wantStatus: http.StatusBadRequest,
+				},
+				{
+					name:       "supported version",
+					version:    protocolVersion20260728,
+					meta:       map[string]any{MetaKeyProtocolVersion: protocolVersion20260728, MetaKeyClientCapabilities: map[string]any{}},
+					wantStatus: http.StatusOK,
+				},
+				{
+					// Legacy requests can carry _meta too; only the protocol version key
+					// marks a request as modern.
+					name:       "legacy request",
+					version:    "1900-01-01",
+					meta:       map[string]any{"progressToken": "p1"},
+					wantStatus: http.StatusBadRequest,
+				},
+				{
+					name:       "unknown version below 2026-07-28, plaintextversionrejection=1",
+					version:    "1900-01-01",
+					meta:       map[string]any{MetaKeyProtocolVersion: "1900-01-01", MetaKeyClientCapabilities: map[string]any{}},
+					plainText:  true,
+					wantStatus: http.StatusBadRequest,
+				},
+				{
+					name:       "legacy request, plaintextversionrejection=1",
+					version:    "1900-01-01",
+					meta:       map[string]any{"progressToken": "p1"},
+					plainText:  true,
+					wantStatus: http.StatusBadRequest,
+				},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					if test.plainText {
+						prev := plaintextversionrejection
+						plaintextversionrejection = "1"
+						t.Cleanup(func() { plaintextversionrejection = prev })
+					}
+					body, err := json.Marshal(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      1,
+						"method":  methodListTools,
+						"params":  map[string]any{"_meta": test.meta},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					req, err := http.NewRequest(http.MethodPost, ts.URL, bytes.NewReader(body))
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Accept", "application/json, text/event-stream")
+					req.Header.Set(protocolVersionHeader, test.version)
+					req.Header.Set(methodHeader, methodListTools)
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer resp.Body.Close()
+					respBody, _ := io.ReadAll(resp.Body)
+
+					if resp.StatusCode != test.wantStatus {
+						t.Fatalf("status = %d, want %d; body = %s", resp.StatusCode, test.wantStatus, respBody)
+					}
+					contentType := baseMediaType(resp.Header.Get("Content-Type"))
+					if test.plainText {
+						if contentType != "text/plain" {
+							t.Errorf("Content-Type = %q, want text/plain; body = %s", contentType, respBody)
+						}
+						return
+					}
+					if contentType != "application/json" {
+						t.Fatalf("Content-Type = %q, want application/json; body = %s", contentType, respBody)
+					}
+					msg, err := jsonrpc.DecodeMessage(respBody)
+					if err != nil {
+						t.Fatalf("decoding response: %v; body = %s", err, respBody)
+					}
+					jresp, ok := msg.(*jsonrpc.Response)
+					if !ok {
+						t.Fatalf("response is not a JSON-RPC response: %s", respBody)
+					}
+					if jresp.ID != jsonrpc2.Int64ID(1) {
+						t.Errorf("response ID = %v, want 1", jresp.ID)
+					}
+					if test.wantStatus == http.StatusOK {
+						if jresp.Error != nil {
+							t.Fatalf("unexpected error: %v", jresp.Error)
+						}
+						return
+					}
+					var jerr *jsonrpc.Error
+					if !errors.As(jresp.Error, &jerr) || jerr.Code != CodeUnsupportedProtocolVersion {
+						t.Fatalf("error = %v, want code %d", jresp.Error, CodeUnsupportedProtocolVersion)
+					}
+					var data UnsupportedProtocolVersionData
+					if err := json.Unmarshal(jerr.Data, &data); err != nil {
+						t.Fatalf("decoding error data: %v; data = %s", err, jerr.Data)
+					}
+					want := UnsupportedProtocolVersionData{
+						Supported: srv.versions,
+						Requested: test.version,
+					}
+					if diff := cmp.Diff(want, data); diff != "" {
+						t.Errorf("error data mismatch (-want +got):\n%s", diff)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestStreamableGetServerCalledOnceForNewPOST(t *testing.T) {

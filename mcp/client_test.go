@@ -434,6 +434,29 @@ func TestClientCapabilities(t *testing.T) {
 				RootsV2: &RootCapabilities{ListChanged: true},
 			},
 		},
+		{
+			name:            "default (new protocol)",
+			configureClient: func(s *Client) {},
+			protocolVersion: protocolVersion20260728,
+			wantCapabilities: &ClientCapabilities{
+				Roots:   RootCapabilities{},
+				RootsV2: &RootCapabilities{},
+			},
+		},
+		{
+			name:            "roots listChanged true (new protocol)",
+			configureClient: func(s *Client) {},
+			clientOpts: ClientOptions{
+				Capabilities: &ClientCapabilities{
+					RootsV2: &RootCapabilities{ListChanged: true},
+				},
+			},
+			protocolVersion: protocolVersion20260728,
+			wantCapabilities: &ClientCapabilities{
+				Roots:   RootCapabilities{},
+				RootsV2: &RootCapabilities{},
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -442,7 +465,7 @@ func TestClientCapabilities(t *testing.T) {
 			tc.configureClient(client)
 			protocolVersion := tc.protocolVersion
 			if protocolVersion == "" {
-				protocolVersion = latestProtocolVersion
+				protocolVersion = protocolVersion20251125
 			}
 			gotCapabilities := client.capabilities(protocolVersion)
 			if diff := cmp.Diff(tc.wantCapabilities, gotCapabilities); diff != "" {
@@ -757,7 +780,7 @@ func TestClientCapabilitiesOverWire(t *testing.T) {
 			}
 			defer ss.Close()
 
-			cs, err := client.Connect(ctx, cTransport, nil)
+			cs, err := client.Connect(ctx, cTransport, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1048,6 +1071,107 @@ func TestClientRejectsIncomingPingOnNewProtocol(t *testing.T) {
 	}
 	if jsonrpcErr.Code != jsonrpc.CodeMethodNotFound {
 		t.Errorf("code = %d, want %d", jsonrpcErr.Code, jsonrpc.CodeMethodNotFound)
+	}
+}
+
+// TestClientRejectsStandaloneListRootsOnNewProtocol verifies that a client
+// session negotiated at 2026-07-28 answers a standalone roots/list request
+// with CodeMethodNotFound, since the 2026-07-28 protocol schema removes it as
+// a top-level request (SEP-2575); servers must use a multi round-trip
+// ListRootsRequest instead.
+func TestClientRejectsStandaloneListRootsOnNewProtocol(t *testing.T) {
+	ctx := context.Background()
+
+	s := NewServer(testImpl, nil)
+	ct, st := NewInMemoryTransports()
+	ss, err := s.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server Connect: %v", err)
+	}
+	defer ss.Close()
+
+	c := NewClient(testImpl, nil)
+	c.AddRoots(&Root{URI: "file:///workspace"})
+	cs, err := c.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client Connect: %v", err)
+	}
+	defer cs.Close()
+
+	if ir := cs.InitializeResult(); ir == nil || ir.ProtocolVersion < protocolVersion20260728 {
+		t.Fatalf("InitializeResult = %+v, want a session negotiated at %s", ir, protocolVersion20260728)
+	}
+
+	// Send roots/list directly, bypassing the send-side guard in
+	// ServerSession.ListRoots, to simulate a non-conforming server.
+	_, err = handleSend[*ListRootsResult](ctx, methodListRoots, newServerRequest(ss, &ListRootsParams{}))
+	var jsonrpcErr *jsonrpc.Error
+	if !errors.As(err, &jsonrpcErr) {
+		t.Fatalf("roots/list to a 2026-07-28 client = %v (%T), want *jsonrpc.Error", err, err)
+	}
+	if jsonrpcErr.Code != jsonrpc.CodeMethodNotFound {
+		t.Errorf("code = %d, want %d", jsonrpcErr.Code, jsonrpc.CodeMethodNotFound)
+	}
+}
+
+func TestClientRejectsStandaloneElicitationAndSamplingOnNewProtocol(t *testing.T) {
+	ctx := context.Background()
+
+	s := NewServer(testImpl, nil)
+	ct, st := NewInMemoryTransports()
+	ss, err := s.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server Connect: %v", err)
+	}
+	defer ss.Close()
+
+	var elicited, sampled atomic.Bool
+	c := NewClient(testImpl, &ClientOptions{
+		ElicitationHandler: func(context.Context, *ElicitRequest) (*ElicitResult, error) {
+			elicited.Store(true)
+			return &ElicitResult{Action: "decline"}, nil
+		},
+		CreateMessageHandler: func(context.Context, *CreateMessageRequest) (*CreateMessageResult, error) {
+			sampled.Store(true)
+			return &CreateMessageResult{Model: "m", Role: "assistant", Content: &TextContent{Text: "x"}}, nil
+		},
+	})
+	cs, err := c.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client Connect: %v", err)
+	}
+	defer cs.Close()
+
+	if ir := cs.InitializeResult(); ir == nil || ir.ProtocolVersion < protocolVersion20260728 {
+		t.Fatalf("InitializeResult = %+v, want a session negotiated at %s", ir, protocolVersion20260728)
+	}
+
+	// Send the requests directly, bypassing the send-side guards in
+	// ServerSession.Elicit and ServerSession.CreateMessage, to simulate a
+	// non-conforming server.
+	_, elicitErr := handleSend[*ElicitResult](ctx, methodElicit, newServerRequest(ss, &ElicitParams{
+		Message:         "name?",
+		RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}},
+	}))
+	_, sampleErr := handleSend[*CreateMessageWithToolsResult](ctx, methodCreateMessage, newServerRequest(ss, &CreateMessageParams{
+		MaxTokens: 10,
+		Messages:  []*SamplingMessage{{Role: "user", Content: &TextContent{Text: "hi"}}},
+	}))
+	for _, tc := range []struct {
+		method string
+		err    error
+		ran    bool
+	}{
+		{methodElicit, elicitErr, elicited.Load()},
+		{methodCreateMessage, sampleErr, sampled.Load()},
+	} {
+		var jsonrpcErr *jsonrpc.Error
+		if !errors.As(tc.err, &jsonrpcErr) || jsonrpcErr.Code != jsonrpc.CodeMethodNotFound {
+			t.Errorf("%s to a 2026-07-28 client = %v, want a *jsonrpc.Error with code %d", tc.method, tc.err, jsonrpc.CodeMethodNotFound)
+		}
+		if tc.ran {
+			t.Errorf("the client's handler ran for a standalone %s", tc.method)
+		}
 	}
 }
 
