@@ -22,6 +22,17 @@ import (
 type Content interface {
 	MarshalJSON() ([]byte, error)
 	fromWire(*wireContent)
+	// wire returns a value that encodes like MarshalJSON but has no MarshalJSON
+	// method, so a parent can encode it without a nested json.Marshal.
+	wire() (any, error)
+}
+
+func marshalWire(c Content) ([]byte, error) {
+	w, err := c.wire()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(w)
 }
 
 // TextContent is a textual content.
@@ -31,20 +42,26 @@ type TextContent struct {
 	Annotations *Annotations
 }
 
-func (c *TextContent) MarshalJSON() ([]byte, error) {
-	// Custom wire format to ensure the required "text" field is always included, even when empty.
-	wire := struct {
-		Type        string       `json:"type"`
-		Text        string       `json:"text"`
-		Meta        Meta         `json:"_meta,omitempty"`
-		Annotations *Annotations `json:"annotations,omitempty"`
-	}{
+func (c *TextContent) MarshalJSON() ([]byte, error) { return marshalWire(c) }
+
+// Custom wire format to ensure the required "text" field is always included, even when empty.
+type textContentWire struct {
+	Type        string       `json:"type"`
+	Text        string       `json:"text"`
+	Meta        Meta         `json:"_meta,omitempty"`
+	Annotations *Annotations `json:"annotations,omitempty"`
+}
+
+func (c *TextContent) wire() (any, error) {
+	if c == nil {
+		return nil, nil
+	}
+	return &textContentWire{
 		Type:        "text",
 		Text:        c.Text,
 		Meta:        c.Meta,
 		Annotations: c.Annotations,
-	}
-	return json.Marshal(wire)
+	}, nil
 }
 
 func (c *TextContent) fromWire(wire *wireContent) {
@@ -61,20 +78,13 @@ type ImageContent struct {
 	MIMEType    string
 }
 
-func (c *ImageContent) MarshalJSON() ([]byte, error) {
-	// Custom wire format to ensure required fields are always included, even when empty.
-	data := c.Data
-	if data == nil {
-		data = []byte{}
+func (c *ImageContent) MarshalJSON() ([]byte, error) { return marshalWire(c) }
+
+func (c *ImageContent) wire() (any, error) {
+	if c == nil {
+		return nil, nil
 	}
-	wire := imageAudioWire{
-		Type:        "image",
-		MIMEType:    c.MIMEType,
-		Data:        data,
-		Meta:        c.Meta,
-		Annotations: c.Annotations,
-	}
-	return json.Marshal(wire)
+	return newImageAudioWire("image", c.MIMEType, c.Data, c.Meta, c.Annotations), nil
 }
 
 func (c *ImageContent) fromWire(wire *wireContent) {
@@ -92,20 +102,13 @@ type AudioContent struct {
 	Annotations *Annotations
 }
 
-func (c AudioContent) MarshalJSON() ([]byte, error) {
-	// Custom wire format to ensure required fields are always included, even when empty.
-	data := c.Data
-	if data == nil {
-		data = []byte{}
+func (c AudioContent) MarshalJSON() ([]byte, error) { return marshalWire(&c) }
+
+func (c *AudioContent) wire() (any, error) {
+	if c == nil {
+		return nil, nil
 	}
-	wire := imageAudioWire{
-		Type:        "audio",
-		MIMEType:    c.MIMEType,
-		Data:        data,
-		Meta:        c.Meta,
-		Annotations: c.Annotations,
-	}
-	return json.Marshal(wire)
+	return newImageAudioWire("audio", c.MIMEType, c.Data, c.Meta, c.Annotations), nil
 }
 
 func (c *AudioContent) fromWire(wire *wireContent) {
@@ -124,6 +127,19 @@ type imageAudioWire struct {
 	Annotations *Annotations `json:"annotations,omitempty"`
 }
 
+func newImageAudioWire(typ, mimeType string, data []byte, meta Meta, annotations *Annotations) *imageAudioWire {
+	if data == nil {
+		data = []byte{}
+	}
+	return &imageAudioWire{
+		Type:        typ,
+		MIMEType:    mimeType,
+		Data:        data,
+		Meta:        meta,
+		Annotations: annotations,
+	}
+}
+
 // ResourceLink is a link to a resource
 type ResourceLink struct {
 	URI         string
@@ -138,8 +154,13 @@ type ResourceLink struct {
 	Icons []Icon `json:"icons,omitempty"`
 }
 
-func (c *ResourceLink) MarshalJSON() ([]byte, error) {
-	return json.Marshal(&wireContent{
+func (c *ResourceLink) MarshalJSON() ([]byte, error) { return marshalWire(c) }
+
+func (c *ResourceLink) wire() (any, error) {
+	if c == nil {
+		return nil, nil
+	}
+	return &wireContent{
 		Type:        "resource_link",
 		URI:         c.URI,
 		Name:        c.Name,
@@ -150,7 +171,7 @@ func (c *ResourceLink) MarshalJSON() ([]byte, error) {
 		Meta:        c.Meta,
 		Annotations: c.Annotations,
 		Icons:       c.Icons,
-	})
+	}, nil
 }
 
 func (c *ResourceLink) fromWire(wire *wireContent) {
@@ -172,13 +193,27 @@ type EmbeddedResource struct {
 	Annotations *Annotations
 }
 
-func (c *EmbeddedResource) MarshalJSON() ([]byte, error) {
-	return json.Marshal(&wireContent{
+func (c *EmbeddedResource) MarshalJSON() ([]byte, error) { return marshalWire(c) }
+
+// embeddedResourceWire holds the fields of wireContent that EmbeddedResource
+// uses, in the same order, with the resource in its wire form.
+type embeddedResourceWire struct {
+	Type        string       `json:"type"`
+	Resource    any          `json:"resource,omitempty"`
+	Meta        Meta         `json:"_meta,omitempty"`
+	Annotations *Annotations `json:"annotations,omitempty"`
+}
+
+func (c *EmbeddedResource) wire() (any, error) {
+	if c == nil {
+		return nil, nil
+	}
+	return &embeddedResourceWire{
 		Type:        "resource",
-		Resource:    c.Resource,
+		Resource:    c.Resource.wire(),
 		Meta:        c.Meta,
 		Annotations: c.Annotations,
-	})
+	}, nil
 }
 
 func (c *EmbeddedResource) fromWire(wire *wireContent) {
@@ -204,25 +239,31 @@ type ToolUseContent struct {
 	Meta  Meta
 }
 
-func (c *ToolUseContent) MarshalJSON() ([]byte, error) {
+func (c *ToolUseContent) MarshalJSON() ([]byte, error) { return marshalWire(c) }
+
+type toolUseContentWire struct {
+	Type  string         `json:"type"`
+	ID    string         `json:"id"`
+	Name  string         `json:"name"`
+	Input map[string]any `json:"input"`
+	Meta  Meta           `json:"_meta,omitempty"`
+}
+
+func (c *ToolUseContent) wire() (any, error) {
+	if c == nil {
+		return nil, nil
+	}
 	input := c.Input
 	if input == nil {
 		input = map[string]any{}
 	}
-	wire := struct {
-		Type  string         `json:"type"`
-		ID    string         `json:"id"`
-		Name  string         `json:"name"`
-		Input map[string]any `json:"input"`
-		Meta  Meta           `json:"_meta,omitempty"`
-	}{
+	return &toolUseContentWire{
 		Type:  "tool_use",
 		ID:    c.ID,
 		Name:  c.Name,
 		Input: input,
 		Meta:  c.Meta,
-	}
-	return json.Marshal(wire)
+	}, nil
 }
 
 func (c *ToolUseContent) fromWire(wire *wireContent) {
@@ -253,7 +294,12 @@ type ToolResultContent struct {
 	Meta    Meta
 }
 
-func (c *ToolResultContent) MarshalJSON() ([]byte, error) {
+func (c *ToolResultContent) MarshalJSON() ([]byte, error) { return marshalWire(c) }
+
+func (c *ToolResultContent) wire() (any, error) {
+	if c == nil {
+		return nil, nil
+	}
 	// Marshal nested content
 	var contentWire []*wireContent
 	for _, content := range c.Content {
@@ -271,7 +317,7 @@ func (c *ToolResultContent) MarshalJSON() ([]byte, error) {
 		contentWire = []*wireContent{} // avoid JSON null
 	}
 
-	wire := struct {
+	wire := &struct {
 		Type              string         `json:"type"`
 		ToolUseID         string         `json:"toolUseId"`
 		Content           []*wireContent `json:"content"`
@@ -286,7 +332,7 @@ func (c *ToolResultContent) MarshalJSON() ([]byte, error) {
 		IsError:           c.IsError,
 		Meta:              c.Meta,
 	}
-	return json.Marshal(wire)
+	return wire, nil
 }
 
 func (c *ToolResultContent) fromWire(wire *wireContent) {
@@ -307,37 +353,34 @@ type ResourceContents struct {
 	Meta     Meta   `json:"_meta,omitempty"`
 }
 
-func (r *ResourceContents) MarshalJSON() ([]byte, error) {
-	// Custom wire format to ensure the required "text" or "blob" field is
-	// always included, even when empty, so a text resource with empty
-	// content still matches the TextResourceContents branch of the spec's
-	// anyOf union instead of matching neither branch.
+func (r *ResourceContents) MarshalJSON() ([]byte, error) { return json.Marshal(r.wire()) }
+
+// Custom wire formats to ensure the required "text" or "blob" field is
+// always included, even when empty, so a text resource with empty
+// content still matches the TextResourceContents branch of the spec's
+// anyOf union instead of matching neither branch.
+type blobResourceContentsWire struct {
+	URI      string `json:"uri"`
+	MIMEType string `json:"mimeType,omitempty"`
+	Blob     []byte `json:"blob"`
+	Meta     Meta   `json:"_meta,omitempty"`
+}
+
+type textResourceContentsWire struct {
+	URI      string `json:"uri"`
+	MIMEType string `json:"mimeType,omitempty"`
+	Text     string `json:"text"`
+	Meta     Meta   `json:"_meta,omitempty"`
+}
+
+func (r *ResourceContents) wire() any {
+	if r == nil {
+		return nil
+	}
 	if r.Blob != nil {
-		wire := struct {
-			URI      string `json:"uri"`
-			MIMEType string `json:"mimeType,omitempty"`
-			Blob     []byte `json:"blob"`
-			Meta     Meta   `json:"_meta,omitempty"`
-		}{
-			URI:      r.URI,
-			MIMEType: r.MIMEType,
-			Blob:     r.Blob,
-			Meta:     r.Meta,
-		}
-		return json.Marshal(wire)
+		return &blobResourceContentsWire{URI: r.URI, MIMEType: r.MIMEType, Blob: r.Blob, Meta: r.Meta}
 	}
-	wire := struct {
-		URI      string `json:"uri"`
-		MIMEType string `json:"mimeType,omitempty"`
-		Text     string `json:"text"`
-		Meta     Meta   `json:"_meta,omitempty"`
-	}{
-		URI:      r.URI,
-		MIMEType: r.MIMEType,
-		Text:     r.Text,
-		Meta:     r.Meta,
-	}
-	return json.Marshal(wire)
+	return &textResourceContentsWire{URI: r.URI, MIMEType: r.MIMEType, Text: r.Text, Meta: r.Meta}
 }
 
 // wireContent is the wire format for content.
