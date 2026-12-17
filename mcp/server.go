@@ -1561,8 +1561,11 @@ func (s *Server) disconnect(cc *ServerSession) {
 		return cc2 == cc
 	})
 
-	for _, subscribedSessions := range s.resourceSubscriptions {
+	for uri, subscribedSessions := range s.resourceSubscriptions {
 		delete(subscribedSessions, cc)
+		if len(subscribedSessions) == 0 {
+			delete(s.resourceSubscriptions, uri)
+		}
 	}
 	delete(s.toolChangeSubscriptions, cc)
 	delete(s.promptChangeSubscriptions, cc)
