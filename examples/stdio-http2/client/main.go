@@ -44,12 +44,10 @@ func main() {
 
 	cmd := exec.Command(*serverPath, strings.Fields(*serverArgs)...)
 	cmd.Stderr = os.Stderr
-	var transport mcp.Transport = &mcp.CommandTransport{Command: cmd}
-	if *useHTTP2 {
-		transport = &mcp.StdioHTTP2CommandTransport{Command: cmd, HTTP2Only: *http2Only, Logger: logger}
-	}
+	transport := &mcp.CommandTransport{Command: cmd, HTTP2: *useHTTP2, HTTP2Only: *http2Only}
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "stdio-http2-example-client", Version: "v0.1.0"}, &mcp.ClientOptions{
+		Logger: logger,
 		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
 			fmt.Printf("  progress %v/%v (server-initiated notification)\n", req.Params.Progress, req.Params.Total)
 		},

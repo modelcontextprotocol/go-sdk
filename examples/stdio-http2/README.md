@@ -13,8 +13,9 @@ A client and a server that both support the placeholder revision
 1. Start on newline-delimited JSON-RPC over stdin/stdout.
 2. `Client.Connect` sends its normal `server/discover`. The server includes
    `2027-03-30` in `supportedVersions`.
-3. `Client.Connect` switches the connection to HTTP/2. The HTTP/2 client
-   preface goes out with the next request.
+3. `Client.Connect` switches the connection to HTTP/2 and completes the
+   HTTP/2 handshake before returning, so a failed upgrade surfaces in
+   `Client.Connect`.
 4. The server recognizes the preface at a JSON-RPC message boundary and waits
    until every in-flight JSON-RPC request has been answered. `Server.Run`
    then serves the existing `StreamableHTTPHandler` (stateless) over HTTP/2
@@ -42,7 +43,7 @@ The prototype also covers the proposal's single-version peers:
 | Side | API |
 | --- | --- |
 | Server | `server.Run(ctx, &mcp.StdioTransport{HTTP2: true})`, the usual call plus one field. Use `HTTP2Only: true` for an HTTP/2-only server. `mcp.IOTransport` has the same fields. |
-| Client | `mcp.StdioHTTP2CommandTransport{Command: cmd}`, used instead of `mcp.CommandTransport`, or `mcp.StdioHTTP2Transport` over arbitrary streams. Use `HTTP2Only: true` for an HTTP/2-only client. |
+| Client | `client.Connect(ctx, &mcp.CommandTransport{Command: cmd, HTTP2: true}, nil)`, the usual call plus one field. Use `HTTP2Only: true` for an HTTP/2-only client. `mcp.IOTransport` has the same fields; for a client they select the client side. |
 
 Example: `examples/stdio-http2`, where `client` launches `server` as a
 subprocess. Both take `-http2-only`. The server also takes `-http2=false` for
@@ -53,20 +54,24 @@ a plain stdio server.
 - **No new dependencies.** HTTP/2 comes from `net/http`'s unencrypted HTTP/2
   (`http.Protocols.SetUnencryptedHTTP2`, Go 1.24+). `golang.org/x/net/http2`
   is not used.
-- **The client transport has no MCP logic.** `StdioHTTP2Transport.Connect`
-  returns an `upgradableConn`. It delegates to a JSON-RPC connection until
+- **The client transport has no MCP logic.** With `HTTP2` set,
+  `CommandTransport` (or `IOTransport` used by a client) returns an
+  `upgradableConn`. It delegates to a JSON-RPC connection until
   `switchToHTTP2` is called, and to a `StreamableClientTransport` connection
   dialed over the same pipes afterwards. `Client.Connect` runs its normal
   discovery, with the real client identity, capabilities, and middleware. It
   calls `switchToHTTP2` when the discovery result advertises the revision.
+- **The switch is eager.** `switchToHTTP2` moves reads and writes to HTTP/2
+  together and completes the HTTP/2 handshake with a no-op request before
+  returning, so there is no split state and no deferred startup error.
 - **Client-side handoff.** A single "line pump" goroutine is the only reader
   of the server's output during the JSON-RPC phase. It stops without
   consuming anything at the first byte that can't start a JSON-RPC message.
   After a switch, that is the first byte of the server's SETTINGS frame,
-  because an HTTP/2 frame header starts with a zero byte. JSON-RPC messages
-  the server wrote before it read the preface, such as notifications, are
-  still delivered to the session. Only then does the HTTP/2 connection start
-  reading.
+  because an HTTP/2 frame header starts with a zero byte. Stray JSON-RPC
+  messages the server wrote before it read the preface are discarded, since
+  the proposal forbids unsolicited output during bootstrap. Only then does
+  the HTTP/2 connection start reading.
 - **Server-side detection.** A `prefaceGate` feeds `ioConn`'s JSON decoder at
   most one line per `Read`, so it sees the first bytes of every message. When
   it sees the preface, it returns EOF without consuming it.
@@ -90,7 +95,10 @@ a plain stdio server.
   - `Server.Run`: continues on HTTP when the transport switched (6 lines).
   - `Client.discover`: calls the switch hook after a successful discovery, or
     after a `-32022` that lists `2027-03-30` (about 10 lines).
-  - `StdioTransport` and `IOTransport` gain an `HTTP2` field.
+  - `Client.Connect`: lets a transport provide a client-specific connection
+    (3 lines), since `IOTransport` serves both roles.
+  - `StdioTransport`, `IOTransport`, and `CommandTransport` gain `HTTP2` and
+    `HTTP2Only` fields.
 
 ## Tests
 
@@ -106,6 +114,8 @@ a plain stdio server.
 - a preface split across writes
 - an invalid preface closing the connection
 - the client-side handoff with JSON-RPC messages that arrive after the preface
+- a server that advertises the revision but never starts HTTP/2: the failure
+  surfaces in `Client.Connect`
 - a pre-discovery server: one discover, then `initialize`
 - an initialize-first client (explicit `ProtocolVersion`) for servers that
   ignore discovery

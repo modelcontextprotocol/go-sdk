@@ -92,7 +92,7 @@ func TestStdioHTTP2_Upgrade(t *testing.T) {
 	}()
 
 	client := NewClient(testImpl, nil)
-	cs, err := client.Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: p.clientW}, nil)
+	cs, err := client.Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestStdioHTTP2_ServerWithoutHTTP2(t *testing.T) {
 	}()
 
 	client := NewClient(testImpl, nil)
-	cs, err := client.Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: p.clientW}, nil)
+	cs, err := client.Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestStdioHTTP2_FragmentedPreface(t *testing.T) {
 
 	client := NewClient(testImpl, nil)
 	w := &byteAtATimeWriter{WriteCloser: p.clientW, remaining: len(http2ClientPreface)}
-	cs, err := client.Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: w}, nil)
+	cs, err := client.Connect(ctx, &IOTransport{Reader: p.clientR, Writer: w, HTTP2: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +370,7 @@ func TestStdioHTTP2_ServerNotifications(t *testing.T) {
 			mu.Unlock()
 		},
 	})
-	cs, err := client.Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: p.clientW}, nil)
+	cs, err := client.Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,26 +400,28 @@ func TestStdioHTTP2_ServerNotifications(t *testing.T) {
 	}
 }
 
-// TestStdioHTTP2_JSONAfterPreface checks the handoff on the client: JSON-RPC
-// messages the server wrote before it read the preface are still delivered to
-// the JSON-RPC connection, and the HTTP/2 connection starts exactly at the
-// first HTTP/2 byte.
+// TestStdioHTTP2_JSONAfterPreface checks the client-side handoff: a stray
+// JSON-RPC message the server wrote before it read the preface is discarded,
+// and HTTP/2 starts exactly at the first HTTP/2 byte. An HTTP2Only client
+// treats the same message as proof that the server lacks HTTP/2 support.
 func TestStdioHTTP2_JSONAfterPreface(t *testing.T) {
 	const note = `{"jsonrpc":"2.0","method":"notifications/message"}` + "\n"
-	pump := startLinePump(bufio.NewReader(strings.NewReader(note + "\n\x00\x00\x12\x04")))
-	gotJSON, err := io.ReadAll(&pumpReader{pump: pump})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(gotJSON) != note {
-		t.Errorf("JSON-RPC connection read %q, want %q", gotJSON, note)
-	}
-	gotH2, err := io.ReadAll(&http2StartReader{pump: pump})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := "\x00\x00\x12\x04"; string(gotH2) != want {
-		t.Errorf("HTTP/2 connection read %q, want %q", gotH2, want)
+	const h2 = "\x00\x00\x12\x04"
+	for _, strict := range []bool{false, true} {
+		pump := startLinePump(bufio.NewReader(strings.NewReader(note + "\n" + h2)))
+		got, err := io.ReadAll(&http2StartReader{pump: pump, strict: strict, timeout: 5 * time.Second})
+		if strict {
+			if !errors.Is(err, errNotHTTP2) {
+				t.Errorf("strict: err = %v, want %v", err, errNotHTTP2)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != h2 {
+			t.Errorf("HTTP/2 connection read %q, want %q", got, h2)
+		}
 	}
 }
 
@@ -509,7 +511,7 @@ func TestStdioHTTP2_InitializeFirst(t *testing.T) {
 		return "" // ignores server/discover
 	})
 	client := NewClient(testImpl, nil)
-	cs, err := client.Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: p.clientW}, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+	cs, err := client.Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true}, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +554,7 @@ func TestStdioHTTP2_PreDiscoveryServer(t *testing.T) {
 		return ""
 	})
 	client := NewClient(testImpl, nil)
-	cs, err := client.Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: p.clientW}, nil)
+	cs, err := client.Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +602,7 @@ func TestStdioHTTP2_HTTP2OnlyServer(t *testing.T) {
 	in, count := countingServerInput(p)
 	go newStdioHTTP2TestServer(nil).Run(ctx, &IOTransport{Reader: in, Writer: p.serverW, HTTP2Only: true})
 
-	cs, err := NewClient(testImpl, nil).Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: p.clientW}, nil)
+	cs, err := NewClient(testImpl, nil).Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +629,7 @@ func TestStdioHTTP2_HTTP2OnlyClient(t *testing.T) {
 			in, count := countingServerInput(p)
 			go newStdioHTTP2TestServer(nil).Run(ctx, &IOTransport{Reader: in, Writer: p.serverW, HTTP2: !only, HTTP2Only: only})
 
-			cs, err := NewClient(testImpl, nil).Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: p.clientW, HTTP2Only: true}, nil)
+			cs, err := NewClient(testImpl, nil).Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true, HTTP2Only: true}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -647,7 +649,7 @@ func TestStdioHTTP2_HTTP2OnlyClientLegacyServer(t *testing.T) {
 	p := newStdioPipes()
 	go newStdioHTTP2TestServer(nil).Run(ctx, &IOTransport{Reader: p.serverR, Writer: p.serverW})
 	start := time.Now()
-	_, err := NewClient(testImpl, nil).Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: p.clientW, HTTP2Only: true, StartTimeout: 5 * time.Second}, nil)
+	_, err := NewClient(testImpl, nil).Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true, HTTP2Only: true, HTTP2StartTimeout: 5 * time.Second}, nil)
 	if err == nil {
 		t.Fatal("Connect succeeded against a legacy server")
 	}
@@ -662,7 +664,7 @@ func TestStdioHTTP2_HTTP2OnlyClientStartTimeout(t *testing.T) {
 	p := newStdioPipes()
 	go io.Copy(io.Discard, p.serverR) // reads but never answers
 	start := time.Now()
-	_, err := NewClient(testImpl, nil).Connect(ctx, &StdioHTTP2Transport{Reader: p.clientR, Writer: p.clientW, HTTP2Only: true, StartTimeout: 300 * time.Millisecond}, nil)
+	_, err := NewClient(testImpl, nil).Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true, HTTP2Only: true, HTTP2StartTimeout: 300 * time.Millisecond}, nil)
 	if err == nil {
 		t.Fatal("Connect succeeded against a silent server")
 	}
@@ -678,5 +680,28 @@ func TestStdioHTTP2_LegacyClientHTTP2OnlyServer(t *testing.T) {
 	go newStdioHTTP2TestServer(nil).Run(ctx, &IOTransport{Reader: p.serverR, Writer: p.serverW, HTTP2Only: true})
 	if _, err := NewClient(testImpl, nil).Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW}, nil); err == nil {
 		t.Fatal("Connect succeeded; want an incompatibility error")
+	}
+}
+
+// TestStdioHTTP2_HandshakeFailureInConnect: the switch completes inside
+// Client.Connect, so a server that advertises the revision but never starts
+// HTTP/2 makes Connect fail, rather than the first request after it.
+func TestStdioHTTP2_HandshakeFailureInConnect(t *testing.T) {
+	ctx := context.Background()
+	p := newStdioPipes()
+	var f fakeStdioServer
+	f.serve(t, p, func(method, id string) string {
+		if method == "server/discover" {
+			return fakeResult(id, `{"supportedVersions":["`+HTTP2StdioProtocolVersion+`","2026-07-28"],"capabilities":{}}`)
+		}
+		return ""
+	})
+	start := time.Now()
+	_, err := NewClient(testImpl, nil).Connect(ctx, &IOTransport{Reader: p.clientR, Writer: p.clientW, HTTP2: true, HTTP2StartTimeout: 300 * time.Millisecond}, nil)
+	if err == nil {
+		t.Fatal("Connect succeeded although the server never started HTTP/2")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("Connect failed after %v, want about the 300ms start timeout", elapsed)
 	}
 }

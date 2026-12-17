@@ -179,11 +179,15 @@ type IOTransport struct {
 	// a negative value disables the cap.
 	MaxLineLength int
 
-	// HTTP2 and HTTP2Only are as in [StdioTransport].
+	// HTTP2 and HTTP2Only enable HTTP/2 over the streams, as proposed in
+	// transports-wg#66. For a server they mean what they mean for
+	// [StdioTransport]; for a client, what they mean for [CommandTransport].
 	//
 	// EXPERIMENTAL: these fields exist to validate the proposal and will change.
 	HTTP2     bool
 	HTTP2Only bool
+	// HTTP2StartTimeout is as in [CommandTransport]; clients only.
+	HTTP2StartTimeout time.Duration
 
 	h2 *http2Switch
 }
@@ -198,6 +202,15 @@ func (t *IOTransport) Connect(context.Context) (Connection, error) {
 }
 
 func (t *IOTransport) extraAdvertisedVersions() []string { return t.h2.extraAdvertisedVersions() }
+
+// connectClient implements [clientConnector]: for a client, HTTP2 and
+// HTTP2Only select the client side of the switch.
+func (t *IOTransport) connectClient(ctx context.Context) (Connection, error) {
+	if !t.HTTP2 && !t.HTTP2Only {
+		return newIOConnLimited(rwc{t.Reader, t.Writer}, t.MaxLineLength), nil
+	}
+	return newUpgradableConn(ctx, t.Reader, t.Writer, rwc{t.Reader, t.Writer}, http2ClientOptions{only: t.HTTP2Only, startTimeout: t.HTTP2StartTimeout, maxLineLength: t.MaxLineLength})
+}
 
 func (t *IOTransport) continueAfterSession(ctx context.Context, s *Server) (bool, error) {
 	return t.h2.continueAfterSession(ctx, s)

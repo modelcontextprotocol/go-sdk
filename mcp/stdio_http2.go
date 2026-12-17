@@ -29,7 +29,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os/exec"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -372,69 +371,69 @@ func (stdioAddr) Network() string { return "stdio" }
 func (stdioAddr) String() string  { return "stdio" }
 
 // ----------------------------------------------------------------------------
-// StdioHTTP2Transport is a client [Transport] over a pair of streams connected
-// to a server's stdout and stdin.
+// Client
 //
-// It starts as a plain JSON-RPC connection, and has no MCP logic of its own:
-// [Client.Connect] performs its normal handshake. If the server/discover
-// result advertises [HTTP2StdioProtocolVersion], [Client.Connect] switches the
-// connection to HTTP/2 on the same streams before using it further; the
-// session continues over the existing Streamable HTTP client connection. If
-// the server does not advertise it, nothing changes: the session stays on
-// JSON-RPC, including the regular initialize fallback.
-//
-// EXPERIMENTAL: see the package-level discussion in stdio_http2.go.
-type StdioHTTP2Transport struct {
-	// Reader is connected to the server's output, Writer to its input.
-	// Closing Writer ends the connection.
-	Reader io.ReadCloser
-	Writer io.WriteCloser
+// A client opts in with [CommandTransport.HTTP2] (or [IOTransport.HTTP2] when
+// the IOTransport is used by a client). The connection starts as plain
+// JSON-RPC and has no MCP logic of its own: [Client.Connect] performs its
+// normal handshake, and switches the connection to HTTP/2 on the same streams
+// when the server/discover result advertises [HTTP2StdioProtocolVersion], or
+// when the server rejects discovery with -32022 listing it. The switch, HTTP/2
+// handshake included, completes inside [Client.Connect], and the session then
+// continues over the existing Streamable HTTP client connection.
 
-	// MaxLineLength is as in [IOTransport].
-	MaxLineLength int
+// defaultHTTP2StartTimeout bounds the HTTP/2 handshake after a switch.
+const defaultHTTP2StartTimeout = 10 * time.Second
 
-	// HTTP2Only makes the client start HTTP/2 at byte zero, without legacy
-	// JSON-RPC discovery, as the proposal recommends for clients that support
-	// only [HTTP2StdioProtocolVersion]. If the server answers with anything but
-	// HTTP/2, or does not start HTTP/2 within StartTimeout, the connection
-	// fails.
-	HTTP2Only bool
-	// StartTimeout bounds how long an HTTP2Only client waits for the server's
-	// first HTTP/2 bytes. If zero, 10s is used.
-	StartTimeout time.Duration
-
-	// Logger receives diagnostics. If nil, nothing is logged.
-	Logger *slog.Logger
+// clientConnector is implemented by transports whose client-side connection
+// differs from the one Connect returns for a server. [Client.Connect] uses it
+// instead of Connect.
+type clientConnector interface {
+	connectClient(ctx context.Context) (Connection, error)
 }
 
-// Connect implements the [Transport] interface.
-func (t *StdioHTTP2Transport) Connect(ctx context.Context) (Connection, error) {
-	pump := startLinePump(bufio.NewReaderSize(t.Reader, 64<<10))
-	closeStreams := closerFunc(func() error { pump.stop(); return errors.Join(t.Reader.Close(), t.Writer.Close()) })
-	c := &upgradableConn{
-		pump:    pump,
-		w:       t.Writer,
-		streams: closeStreams,
-		logger:  ensureLogger(t.Logger),
-		h2Ready: make(chan struct{}),
+// clientTransport adapts a clientConnector to [Transport].
+type clientTransport struct{ clientConnector }
+
+func (t clientTransport) Connect(ctx context.Context) (Connection, error) {
+	return t.connectClient(ctx)
+}
+
+// http2ClientOptions are a transport's client-side HTTP/2 settings.
+type http2ClientOptions struct {
+	only          bool // start HTTP/2 at byte zero, without legacy discovery
+	startTimeout  time.Duration
+	maxLineLength int
+}
+
+// newUpgradableConn returns a client connection that reads the server's output
+// from r and writes its input to w; closer closes both.
+func newUpgradableConn(ctx context.Context, r io.Reader, w io.Writer, closer io.Closer, opts http2ClientOptions) (Connection, error) {
+	pump := startLinePump(bufio.NewReaderSize(r, 64<<10))
+	timeout := opts.startTimeout
+	if timeout <= 0 {
+		timeout = defaultHTTP2StartTimeout
 	}
-	if t.HTTP2Only {
+	c := &upgradableConn{
+		pump:        pump,
+		w:           w,
+		streams:     closerFunc(func() error { pump.stop(); return closer.Close() }),
+		logger:      ensureLogger(nil),
+		h2Ready:     make(chan struct{}),
+		startReader: &http2StartReader{pump: pump, strict: opts.only, timeout: timeout},
+	}
+	if opts.only {
 		// No JSON-RPC phase: any JSON-RPC from the server means it does not
 		// speak HTTP/2 over STDIO.
-		timeout := t.StartTimeout
-		if timeout <= 0 {
-			timeout = 10 * time.Second
-		}
 		c.jsonDone = true
-		c.startReader = &http2StartReader{pump: pump, strict: true, timeout: timeout}
 		if err := c.switchToHTTP2(ctx); err != nil {
-			closeStreams.Close()
+			c.Close()
 			return nil, err
 		}
 		return c, nil
 	}
-	c.json = newIOConnLimited(rwc{readCloser{&pumpReader{pump: pump}, closerFunc(func() error { return nil })}, nopCloserWriter{t.Writer}}, t.MaxLineLength)
-	c.startReader = &http2StartReader{pump: pump}
+	c.jsonReader = &pumpReader{pump: pump, stop: make(chan struct{})}
+	c.json = newIOConnLimited(rwc{readCloser{c.jsonReader, closerFunc(func() error { return nil })}, nopCloserWriter{w}}, opts.maxLineLength)
 	return c, nil
 }
 
@@ -445,42 +444,46 @@ type http2Upgrader interface {
 	switched() bool
 }
 
-// maybeSwitchToHTTP2 switches conn to HTTP/2 if it supports that and the
-// server's discovery result advertises [HTTP2StdioProtocolVersion]. It is
-// called by [Client.Connect] right after a successful server/discover, when no
-// other request is in flight.
-func maybeSwitchToHTTP2(ctx context.Context, conn Connection, res *DiscoverResult) error {
+// maybeSwitchToHTTP2 is called by [Client.Connect] with the outcome of
+// server/discover, when no other request is in flight. It switches conn to
+// HTTP/2 if conn supports that and the server advertised
+// [HTTP2StdioProtocolVersion]: in the DiscoverResult, or, for a server that
+// supports only that revision, in error.data.supported of an
+// UnsupportedProtocolVersion (-32022) error. It reports whether it switched
+// (or tried to).
+func maybeSwitchToHTTP2(ctx context.Context, conn Connection, res *DiscoverResult, discoverErr error) (bool, error) {
 	u, ok := conn.(http2Upgrader)
-	if !ok || !slices.Contains(res.SupportedVersions, HTTP2StdioProtocolVersion) {
-		return nil
-	}
-	return u.switchToHTTP2(ctx)
-}
-
-// maybeSwitchToHTTP2OnError handles a server/discover error. A server that
-// only supports [HTTP2StdioProtocolVersion] rejects legacy requests with
-// UnsupportedProtocolVersion (-32022) listing that revision in
-// error.data.supported; the client then switches instead of falling back. It
-// reports whether it switched (or tried to).
-func maybeSwitchToHTTP2OnError(ctx context.Context, conn Connection, discoverErr error) (bool, error) {
-	u, ok := conn.(http2Upgrader)
-	var werr *jsonrpc.Error
-	if !ok || u.switched() || !errors.As(discoverErr, &werr) || werr.Code != CodeUnsupportedProtocolVersion {
+	if !ok || u.switched() {
 		return false, nil
 	}
-	var data UnsupportedProtocolVersionData
-	if json.Unmarshal(werr.Data, &data) != nil || !slices.Contains(data.Supported, HTTP2StdioProtocolVersion) {
+	var versions []string
+	if discoverErr == nil {
+		versions = res.SupportedVersions
+	} else {
+		var werr *jsonrpc.Error
+		if !errors.As(discoverErr, &werr) || werr.Code != CodeUnsupportedProtocolVersion {
+			return false, nil
+		}
+		var data UnsupportedProtocolVersionData
+		if json.Unmarshal(werr.Data, &data) != nil {
+			return false, nil
+		}
+		versions = data.Supported
+	}
+	if !slices.Contains(versions, HTTP2StdioProtocolVersion) {
 		return false, nil
 	}
 	return true, u.switchToHTTP2(ctx)
 }
 
-// upgradableConn is the client's [Connection] for [StdioHTTP2Transport]. It
-// delegates to a JSON-RPC connection until switchToHTTP2, and to a Streamable
-// HTTP client connection carried by HTTP/2 on the same streams afterwards. The
-// jsonrpc2.Connection bound to it by [Client.Connect] is unaware of the switch.
+// upgradableConn is the client's [Connection] for a transport with HTTP/2
+// enabled. It delegates to a JSON-RPC connection until switchToHTTP2, and to a
+// Streamable HTTP client connection carried by HTTP/2 on the same streams
+// afterwards. The jsonrpc2.Connection bound to it by [Client.Connect] is
+// unaware of the switch.
 type upgradableConn struct {
-	json        *ioConn // nil for HTTP2Only
+	json        *ioConn     // nil for HTTP2Only
+	jsonReader  *pumpReader // feeds json; stopped by the switch
 	startReader *http2StartReader
 	pump        *linePump
 	w           io.Writer
@@ -513,13 +516,8 @@ func (c *upgradableConn) switched() bool {
 	return c.switching
 }
 
-// Read reads from the JSON-RPC connection until it ends because the server's
-// output switched to HTTP/2, then from the HTTP/2 connection.
-//
-// JSON-RPC messages the server wrote before it read the preface (for example
-// notifications) may arrive after the switch has started; they are still
-// delivered, since the JSON-RPC connection keeps reading until the first
-// HTTP/2 byte.
+// Read reads from the JSON-RPC connection until the switch stops it, then
+// from the HTTP/2 connection.
 func (c *upgradableConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 	c.mu.Lock()
 	jsonDone := c.jsonDone
@@ -582,6 +580,9 @@ func (c *upgradableConn) clientSessionUpdated(state clientSessionState) {
 	}
 }
 
+// switchToHTTP2 moves both directions to HTTP/2 at once and completes the
+// HTTP/2 handshake before returning, so that a failed upgrade surfaces in
+// [Client.Connect] rather than on the first request after it.
 func (c *upgradableConn) switchToHTTP2(ctx context.Context) error {
 	c.mu.Lock()
 	if c.switching {
@@ -591,6 +592,14 @@ func (c *upgradableConn) switchToHTTP2(ctx context.Context) error {
 	c.switching = true
 	c.mu.Unlock()
 	c.logger.Debug("stdio: switching to HTTP/2")
+
+	// Stop the JSON-RPC connection now: its pending Read returns, and the
+	// jsonrpc2 read loop moves on to the HTTP/2 connection. No legacy
+	// response can be pending (Client.Connect switches between requests), and
+	// the proposal forbids unsolicited server output during bootstrap.
+	if c.jsonReader != nil {
+		close(c.jsonReader.stop)
+	}
 
 	conn := &pipeConn{r: c.startReader, w: c.w}
 	var dialed atomic.Bool
@@ -608,16 +617,16 @@ func (c *upgradableConn) switchToHTTP2(ctx context.Context) error {
 			return conn, nil
 		},
 	}
+	httpClient := &http.Client{Transport: tr}
 	st := &StreamableClientTransport{
 		Endpoint:   stdioHTTP2Endpoint,
-		HTTPClient: &http.Client{Transport: tr},
+		HTTPClient: httpClient,
 		MaxRetries: -1,
 	}
 	h2, err := st.Connect(ctx)
 	if err != nil {
 		return err
 	}
-	// The HTTP/2 preface goes out when the first HTTP request dials.
 	c.mu.Lock()
 	c.h2 = &closingConn{Connection: h2, onClose: tr.CloseIdleConnections}
 	state := c.state
@@ -628,6 +637,23 @@ func (c *upgradableConn) switchToHTTP2(ctx context.Context) error {
 		}
 	}
 	close(c.h2Ready)
+
+	// Complete the HTTP/2 handshake (preface, SETTINGS) now. Any response
+	// proves the connection works; the endpoint does not serve OPTIONS.
+	hctx, cancel := context.WithTimeout(ctx, c.startReader.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(hctx, http.MethodOptions, stdioHTTP2Endpoint, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		if serr := c.startReader.startErr(); serr != nil {
+			err = serr
+		}
+		return fmt.Errorf("stdio: HTTP/2 startup failed: %w", err)
+	}
+	resp.Body.Close()
 	return nil
 }
 
@@ -649,10 +675,10 @@ func (c *closingConn) clientSessionUpdated(state clientSessionState) {
 	}
 }
 
-// linePump is the only reader of the server's output during the JSON-RPC
-// phase. It delivers complete JSON-RPC lines, and stops without consuming
-// anything at the first byte that cannot start one, which after a switch is
-// the first byte of the server's HTTP/2 SETTINGS frame.
+// linePump is the only reader of the server's output before HTTP/2 starts.
+// It delivers complete JSON-RPC lines, and stops without consuming anything
+// at the first byte that cannot start one, which after a switch is the first
+// byte of the server's HTTP/2 SETTINGS frame.
 type linePump struct {
 	br      *bufio.Reader
 	lines   chan []byte
@@ -713,36 +739,38 @@ func (p *linePump) err() error {
 // a JSON-RPC message.
 var errNotJSONRPC = errors.New("output is not JSON-RPC")
 
-// pumpReader feeds a JSON-RPC decoder from a linePump.
+// pumpReader feeds the JSON-RPC decoder from a linePump until stop is closed.
 type pumpReader struct {
 	pump *linePump
+	stop chan struct{}
 	cur  []byte
 }
 
 func (r *pumpReader) Read(p []byte) (int, error) {
 	for len(r.cur) == 0 {
-		line, ok := <-r.pump.lines
-		if !ok {
-			if err := r.pump.err(); err != nil && err != errNotJSONRPC {
-				return 0, err
+		select {
+		case line, ok := <-r.pump.lines:
+			if !ok {
+				if err := r.pump.err(); err != nil && err != errNotJSONRPC {
+					return 0, err
+				}
+				return 0, io.EOF
 			}
+			r.cur = line
+		case <-r.stop:
 			return 0, io.EOF
 		}
-		r.cur = line
 	}
 	n := copy(p, r.cur)
 	r.cur = r.cur[n:]
 	return n, nil
 }
 
-// http2StartReader delivers the server's output to the HTTP/2 client once the
-// pump has stopped at the first HTTP/2 byte. Until then, the JSON-RPC
-// connection keeps receiving any JSON-RPC messages the server wrote before it
-// read the preface.
-//
-// In strict mode (HTTP2Only clients), nothing consumes JSON-RPC: a JSON-RPC
-// message from the server, or no HTTP/2 bytes within timeout, means the server
-// does not speak HTTP/2 over STDIO.
+// http2StartReader delivers the server's output to the HTTP/2 client. Before
+// the first HTTP/2 byte it consumes the pump: stray JSON-RPC lines are
+// discarded, or, in strict mode (HTTP2Only clients), mean that the server does
+// not speak HTTP/2 over STDIO. If HTTP/2 does not start within timeout, the
+// connection fails.
 type http2StartReader struct {
 	pump    *linePump
 	strict  bool
@@ -769,14 +797,20 @@ var errNotHTTP2 = errors.New("server answered with JSON-RPC, not HTTP/2: it does
 
 func (r *http2StartReader) Read(p []byte) (int, error) {
 	if !r.started {
-		if r.strict {
-			timer := time.NewTimer(r.timeout)
-			defer timer.Stop()
+		timer := time.NewTimer(r.timeout)
+		defer timer.Stop()
+	wait:
+		for {
 			select {
 			case _, ok := <-r.pump.lines:
-				if ok {
+				if !ok {
+					break wait
+				}
+				if r.strict {
 					return r.fail(errNotHTTP2)
 				}
+				// A stray JSON-RPC message written before the server read
+				// the preface; the proposal forbids these during bootstrap.
 			case <-timer.C:
 				return r.fail(fmt.Errorf("server did not start HTTP/2 within %v", r.timeout))
 			}
@@ -801,45 +835,3 @@ type readCloser struct {
 type closerFunc func() error
 
 func (f closerFunc) Close() error { return f() }
-
-// StdioHTTP2CommandTransport is like [CommandTransport], but may switch to
-// HTTP/2 over STDIO as described for [StdioHTTP2Transport].
-//
-// EXPERIMENTAL: see the package-level discussion in stdio_http2.go.
-type StdioHTTP2CommandTransport struct {
-	Command *exec.Cmd
-	// TerminateDuration is as in [CommandTransport].
-	TerminateDuration time.Duration
-	// HTTP2Only, StartTimeout, and Logger are as in [StdioHTTP2Transport].
-	HTTP2Only    bool
-	StartTimeout time.Duration
-	Logger       *slog.Logger
-}
-
-// Connect starts the command and connects to it over stdin/stdout.
-func (t *StdioHTTP2CommandTransport) Connect(ctx context.Context) (Connection, error) {
-	stdout, err := t.Command.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdin, err := t.Command.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := t.Command.Start(); err != nil {
-		return nil, err
-	}
-	td := t.TerminateDuration
-	if td <= 0 {
-		td = defaultTerminateDuration
-	}
-	pipes := &pipeRWC{t.Command, io.NopCloser(stdout), stdin, td}
-	inner := &StdioHTTP2Transport{
-		Reader:       io.NopCloser(pipes), // close via stdin, not stdout
-		Writer:       pipes,
-		HTTP2Only:    t.HTTP2Only,
-		StartTimeout: t.StartTimeout,
-		Logger:       t.Logger,
-	}
-	return inner.Connect(ctx)
-}

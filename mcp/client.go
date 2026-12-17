@@ -311,6 +311,9 @@ func (c *Client) capabilities(protocolVersion string) *ClientCapabilities {
 // server, calls or notifications will return an error wrapping
 // [ErrConnectionClosed].
 func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOptions) (cs *ClientSession, err error) {
+	if cc, ok := t.(clientConnector); ok {
+		t = clientTransport{cc}
+	}
 	cs, err = connect(ctx, t, c, (*clientSessionState)(nil), nil, c.opts.Logger)
 	if err != nil {
 		return nil, err
@@ -438,18 +441,13 @@ func (c *Client) discover(ctx context.Context, cs *ClientSession) (*InitializeRe
 	}
 	req := &DiscoverRequest{Session: cs, Params: params}
 	res, err := handleSend[*DiscoverResult](ctx, methodDiscover, req)
-	if err != nil {
-		// A server that only speaks HTTP/2 over STDIO rejects discovery with
-		// -32022 listing that revision; switch, then discover over HTTP/2.
-		if switched, serr := maybeSwitchToHTTP2OnError(ctx, cs.mcpConn, err); switched {
-			if serr != nil {
-				return nil, serr
-			}
-			return c.discover(ctx, cs)
-		}
-		return nil, err
+	if switched, serr := maybeSwitchToHTTP2(ctx, cs.mcpConn, res, err); serr != nil {
+		return nil, serr
+	} else if switched && err != nil {
+		// Switched on -32022; discover again over HTTP/2 to get a DiscoverResult.
+		return c.discover(ctx, cs)
 	}
-	if err := maybeSwitchToHTTP2(ctx, cs.mcpConn, res); err != nil {
+	if err != nil {
 		return nil, err
 	}
 
