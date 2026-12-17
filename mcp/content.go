@@ -142,7 +142,7 @@ func (c *ResourceLink) MarshalJSON() ([]byte, error) {
 	return json.Marshal(&wireContent{
 		Type:        "resource_link",
 		URI:         c.URI,
-		Name:        c.Name,
+		Name:        &c.Name,
 		Title:       c.Title,
 		Description: c.Description,
 		MIMEType:    c.MIMEType,
@@ -155,7 +155,9 @@ func (c *ResourceLink) MarshalJSON() ([]byte, error) {
 
 func (c *ResourceLink) fromWire(wire *wireContent) {
 	c.URI = wire.URI
-	c.Name = wire.Name
+	if wire.Name != nil {
+		c.Name = *wire.Name
+	}
 	c.Title = wire.Title
 	c.Description = wire.Description
 	c.MIMEType = wire.MIMEType
@@ -227,7 +229,9 @@ func (c *ToolUseContent) MarshalJSON() ([]byte, error) {
 
 func (c *ToolUseContent) fromWire(wire *wireContent) {
 	c.ID = wire.ID
-	c.Name = wire.Name
+	if wire.Name != nil {
+		c.Name = *wire.Name
+	}
 	c.Input = wire.Input
 	c.Meta = wire.Meta
 }
@@ -352,7 +356,7 @@ type wireContent struct {
 	Data              []byte            `json:"data,omitempty"`              // ImageContent, AudioContent
 	Resource          *ResourceContents `json:"resource,omitempty"`          // EmbeddedResource
 	URI               string            `json:"uri,omitempty"`               // ResourceLink
-	Name              string            `json:"name,omitempty"`              // ResourceLink, ToolUseContent
+	Name              *string           `json:"name,omitempty"`              // ResourceLink, ToolUseContent
 	Title             string            `json:"title,omitempty"`             // ResourceLink
 	Description       string            `json:"description,omitempty"`       // ResourceLink
 	Size              *int64            `json:"size,omitempty"`              // ResourceLink
