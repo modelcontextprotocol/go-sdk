@@ -44,12 +44,16 @@ func (mc *methodCache[R]) get(key string) (R, bool) {
 }
 
 // put stores result under key whatever its TTL, because lookupTool reads
-// tools/list entries after they expire.
+// tools/list entries after they expire. To add a key to a full cache, it
+// removes the oldest entry.
 func (mc *methodCache[R]) put(key string, result R) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
 	if mc.cachedValues == nil {
 		mc.cachedValues = make(map[string]*cacheEntry[R])
+	}
+	if _, ok := mc.cachedValues[key]; !ok && len(mc.cachedValues) >= maxCacheEntries {
+		mc.deleteOldest()
 	}
 	mc.cachedValues[key] = &cacheEntry[R]{
 		result:     result,
@@ -57,9 +61,8 @@ func (mc *methodCache[R]) put(key string, result R) {
 	}
 }
 
-// maxCacheEntries is the most entries putCacheable keeps in a cache, since the
-// number of distinct keys, such as resource URIs, is up to the caller and the
-// server.
+// maxCacheEntries bounds each cache, since the number of distinct keys,
+// such as cursors and resource URIs, is up to the caller and the server.
 const maxCacheEntries = 512
 
 // putCacheable stores result under key if its TTL is positive, and removes
