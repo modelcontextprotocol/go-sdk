@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"reflect"
 
 	internaljson "github.com/modelcontextprotocol/go-sdk/internal/json"
 )
@@ -157,6 +159,11 @@ func toWireError(err error) *WireError {
 }
 
 func EncodeMessage(msg Message) ([]byte, error) {
+	if resp, ok := msg.(*Response); ok {
+		if data, ok := encodeResult(resp); ok {
+			return data, nil
+		}
+	}
 	wire := wireCombined{VersionTag: wireVersion}
 	msg.marshal(&wire)
 	data, err := jsonMarshal(&wire)
@@ -249,6 +256,37 @@ func marshalToRaw(obj any) (json.RawMessage, error) {
 	if obj == nil {
 		return nil, nil
 	}
+	// Use a Marshaler's output as is, to save a copy of a large result.
+	// The encoder writes null for a nil pointer, so leave those to it, and
+	// a json.RawMessage is the caller's buffer, so let the encoder copy it.
+	v := reflect.ValueOf(obj)
+	m, ok := obj.(json.Marshaler)
+	switch obj.(type) {
+	case json.RawMessage, *json.RawMessage:
+		ok = false
+	}
+	if ok && (v.Kind() != reflect.Pointer || !v.IsNil()) {
+		data, err := m.MarshalJSON()
+		if err != nil {
+			return nil, &json.MarshalerError{Type: reflect.TypeOf(obj), Err: err}
+		}
+		if validForWire(data) {
+			return json.RawMessage(data), nil
+		}
+		// A nil RawMessage encodes as null; keep empty output an error.
+		if data == nil {
+			data = []byte{}
+		}
+		// Re-encode data instead of obj, so MarshalJSON is not called again.
+		data, err = jsonMarshal(json.RawMessage(data))
+		if err != nil {
+			if merr, ok := errors.AsType[*json.MarshalerError](err); ok {
+				err = merr.Err
+			}
+			return nil, &json.MarshalerError{Type: reflect.TypeOf(obj), Err: err}
+		}
+		return json.RawMessage(data), nil
+	}
 	data, err := jsonMarshal(obj)
 	if err != nil {
 		return nil, err
@@ -266,4 +304,35 @@ func jsonMarshal(obj any) ([]byte, error) {
 	}
 	// json.Encoder.Encode adds a trailing newline. Trim it to be consistent with json.Marshal.
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// encodeResult writes the envelope around the encoded result, so a large
+// result is not copied again. It reports false when the caller must encode.
+func encodeResult(resp *Response) ([]byte, bool) {
+	if resp.Error != nil || resp.ID.value == nil || len(resp.Result) == 0 || !validForWire(resp.Result) {
+		return nil, false
+	}
+	id, err := jsonMarshal(resp.ID.value)
+	if err != nil {
+		return nil, false
+	}
+	const head, sep, tail = `{"jsonrpc":"` + wireVersion + `","id":`, `,"result":`, `}`
+	// The extra byte lets the stdio transport append '\n' without a copy.
+	size := len(head) + len(id) + len(sep) + len(tail) + 1
+	if len(resp.Result) > math.MaxInt-size {
+		return nil, false
+	}
+	data := make([]byte, 0, size+len(resp.Result))
+	data = append(data, head...)
+	data = append(data, id...)
+	data = append(data, sep...)
+	data = append(data, resp.Result...)
+	data = append(data, tail...)
+	return data, true
+}
+
+// validForWire reports whether data is valid JSON with no line break, which
+// would split a message on stdio. Strings cannot hold a raw line break.
+func validForWire(data []byte) bool {
+	return bytes.IndexByte(data, '\n') < 0 && bytes.IndexByte(data, '\r') < 0 && json.Valid(data)
 }
