@@ -162,8 +162,14 @@ func defaultSendingMethodHandler(ctx context.Context, method string, req Request
 	// Create the result to unmarshal into.
 	// The concrete type of the result is the return type of the receiving function.
 	res := info.newResult()
+	if list, ok := res.(*ListResourcesResult); ok {
+		res = &wireListResourcesResult{ListResourcesResult: list}
+	}
 	if err := call(ctx, req.GetSession().getConn(), method, params, res); err != nil {
 		return nil, err
+	}
+	if list, ok := res.(*wireListResourcesResult); ok {
+		return list.result(), nil
 	}
 	return res, nil
 }

@@ -113,6 +113,10 @@ func TestContent(t *testing.T) {
 			`{"type":"resource_link","uri":"file:///reports/q3.pdf","name":""}`,
 		},
 		{
+			&mcp.ResourceLink{URI: "file:///empty", Name: "empty", Size: new(int64)},
+			`{"type":"resource_link","uri":"file:///empty","name":"empty","size":0}`,
+		},
+		{
 			&mcp.ResourceLink{
 				URI:  "file:///path/to/file.txt",
 				Name: "file.txt",

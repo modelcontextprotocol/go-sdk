@@ -1376,6 +1376,30 @@ func (x *ListResourcesResult) isResult()              {}
 func (x *ListResourcesResult) isNil() bool            { return x == nil }
 func (x *ListResourcesResult) nextCursorPtr() *string { return &x.NextCursor }
 
+// Decode sizes on the wire without adding an UnmarshalJSON method to
+// Resource, which would also take over decoding for types that embed it.
+type wireListResourcesResult struct {
+	*ListResourcesResult
+	Resources []*struct {
+		Resource
+		Size resourceSize `json:"size"`
+	} `json:"resources"`
+}
+
+func (w *wireListResourcesResult) result() *ListResourcesResult {
+	r := w.ListResourcesResult
+	if w.Resources != nil {
+		r.Resources = make([]*Resource, len(w.Resources))
+	}
+	for i, item := range w.Resources {
+		if item != nil {
+			item.Resource.Size = int64(item.Size)
+			r.Resources[i] = &item.Resource
+		}
+	}
+	return r
+}
+
 // ListRootsParams holds parameters for a roots/list request.
 //
 // Deprecated: the roots feature is deprecated as of protocol version
@@ -1802,6 +1826,29 @@ type Resource struct {
 	URI string `json:"uri"`
 	// Icons for the resource, if any.
 	Icons []Icon `json:"icons,omitempty"`
+}
+
+// JSON Schema integers include numbers written with a decimal point or
+// exponent. Check the original token so rounding cannot change the byte count.
+type resourceSize int64
+
+func (s *resourceSize) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil // match unmarshaling into an int64
+	}
+	n := json.Number(data)
+	if i, err := n.Int64(); err == nil {
+		*s = resourceSize(i)
+		return nil
+	}
+	if f, err := n.Float64(); err == nil {
+		v, _ := exactInteger(n, f)
+		if i, ok := v.(int64); ok {
+			*s = resourceSize(i)
+			return nil
+		}
+	}
+	return fmt.Errorf("resource size must be an integer in the int64 range")
 }
 
 type ResourceListChangedParams struct {

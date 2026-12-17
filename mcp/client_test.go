@@ -475,6 +475,69 @@ func TestClientCapabilities(t *testing.T) {
 	}
 }
 
+func TestResourceSize(t *testing.T) {
+	for _, test := range []struct {
+		size    string
+		want    int64
+		wantErr bool
+	}{
+		{"null", 0, false},
+		{"0.0", 0, false},
+		{"1000", 1000, false},
+		{"1000.0", 1000, false},
+		{"1e3", 1000, false},
+		{"9.007199254740993e15", 9007199254740993, false},
+		{"9223372036854775807.0", 9223372036854775807, false},
+		{"9223372036854775808", 0, true},
+		{"9223372036854775808.0", 0, true},
+		{"1.5", 0, true},
+		{"1.00000000000000000001", 0, true},
+		{"1e-999", 0, true},
+		{`"1000"`, 0, true},
+	} {
+		t.Run(test.size, func(t *testing.T) {
+			const listResult = `{"resultType":"complete","cacheScope":"public","ttlMs":0,"resources":[{"uri":"file:///log","name":"log","size":%s}]}`
+			const toolResult = `{"resultType":"complete","content":[{"type":"resource_link","uri":"file:///log","name":"log","size":%s}]}`
+			srv := NewServer(testImpl, nil)
+			srv.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
+				return func(ctx context.Context, method string, req Request) (Result, error) {
+					switch method {
+					case methodListResources:
+						return &rawJSONResult{raw: fmt.Sprintf(listResult, test.size)}, nil
+					case methodCallTool:
+						return &rawJSONResult{raw: fmt.Sprintf(toolResult, test.size)}, nil
+					}
+					return next(ctx, method, req)
+				}
+			})
+			cs := mustConnect(t, srv, nil)
+
+			list, err := cs.ListResources(t.Context(), nil)
+			if (err != nil) != test.wantErr {
+				t.Errorf("ListResources() error = %v, wantErr %v", err, test.wantErr)
+			} else if err == nil {
+				want := []*Resource{{URI: "file:///log", Name: "log", Size: test.want}}
+				if diff := cmp.Diff(want, list.Resources); diff != "" {
+					t.Errorf("ListResources() mismatch (-want +got):\n%s", diff)
+				}
+			}
+
+			call, err := cs.CallTool(t.Context(), &CallToolParams{Name: "log"})
+			if (err != nil) != test.wantErr {
+				t.Errorf("CallTool() error = %v, wantErr %v", err, test.wantErr)
+			} else if err == nil {
+				link := &ResourceLink{URI: "file:///log", Name: "log"}
+				if test.size != "null" {
+					link.Size = &test.want
+				}
+				if diff := cmp.Diff([]Content{link}, call.Content); diff != "" {
+					t.Errorf("CallTool() mismatch (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
 func TestLookupTool(t *testing.T) {
 	tool1 := &Tool{Name: "tool1", Description: "first"}
 	tool2 := &Tool{Name: "tool2", Description: "second"}

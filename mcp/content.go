@@ -146,7 +146,7 @@ func (c *ResourceLink) MarshalJSON() ([]byte, error) {
 		Title:       c.Title,
 		Description: c.Description,
 		MIMEType:    c.MIMEType,
-		Size:        c.Size,
+		Size:        (*resourceSize)(c.Size),
 		Meta:        c.Meta,
 		Annotations: c.Annotations,
 		Icons:       c.Icons,
@@ -161,7 +161,7 @@ func (c *ResourceLink) fromWire(wire *wireContent) {
 	c.Title = wire.Title
 	c.Description = wire.Description
 	c.MIMEType = wire.MIMEType
-	c.Size = wire.Size
+	c.Size = (*int64)(wire.Size)
 	c.Meta = wire.Meta
 	c.Annotations = wire.Annotations
 	c.Icons = wire.Icons
@@ -359,7 +359,7 @@ type wireContent struct {
 	Name              *string           `json:"name,omitempty"`              // ResourceLink, ToolUseContent
 	Title             string            `json:"title,omitempty"`             // ResourceLink
 	Description       string            `json:"description,omitempty"`       // ResourceLink
-	Size              *int64            `json:"size,omitempty"`              // ResourceLink
+	Size              *resourceSize     `json:"size,omitempty"`              // ResourceLink
 	Meta              Meta              `json:"_meta,omitempty"`             // all types
 	Annotations       *Annotations      `json:"annotations,omitempty"`       // all types except ToolUseContent, ToolResultContent
 	Icons             []Icon            `json:"icons,omitempty"`             // ResourceLink
