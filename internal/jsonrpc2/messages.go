@@ -89,6 +89,9 @@ type Response struct {
 	// Extra is additional information that does not appear on the wire. It can be
 	// used to pass information from the underlying transport to the application.
 	Extra any
+	// resultForWire is set when Result is a MarshalJSON output that
+	// validForWire accepted, so EncodeMessage can write it as is.
+	resultForWire bool
 }
 
 // StringID creates a new string request identifier.
@@ -129,8 +132,8 @@ func (msg *Request) marshal(to *wireCombined) {
 // NewResponse constructs a new Response message that is a reply to the
 // supplied. If err is set result may be ignored.
 func NewResponse(id ID, result any, rerr error) (*Response, error) {
-	r, merr := marshalToRaw(result)
-	return &Response{ID: id, Result: r, Error: rerr}, merr
+	r, forWire, merr := marshalResult(result)
+	return &Response{ID: id, Result: r, Error: rerr, resultForWire: forWire}, merr
 }
 
 func (msg *Response) marshal(to *wireCombined) {
@@ -253,8 +256,15 @@ func DecodeMessage(data []byte) (Message, error) {
 }
 
 func marshalToRaw(obj any) (json.RawMessage, error) {
+	data, _, err := marshalResult(obj)
+	return data, err
+}
+
+// marshalResult is marshalToRaw that also reports whether the output is a
+// MarshalJSON output used as is, which EncodeMessage can then write as is.
+func marshalResult(obj any) (json.RawMessage, bool, error) {
 	if obj == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	// Use a Marshaler's output as is, to save a copy of a large result.
 	// The encoder writes null for a nil pointer, so leave those to it, and
@@ -268,10 +278,10 @@ func marshalToRaw(obj any) (json.RawMessage, error) {
 	if ok && (v.Kind() != reflect.Pointer || !v.IsNil()) {
 		data, err := m.MarshalJSON()
 		if err != nil {
-			return nil, &json.MarshalerError{Type: reflect.TypeOf(obj), Err: err}
+			return nil, false, &json.MarshalerError{Type: reflect.TypeOf(obj), Err: err}
 		}
 		if validForWire(data) {
-			return json.RawMessage(data), nil
+			return json.RawMessage(data), true, nil
 		}
 		// A nil RawMessage encodes as null; keep empty output an error.
 		if data == nil {
@@ -283,15 +293,15 @@ func marshalToRaw(obj any) (json.RawMessage, error) {
 			if merr, ok := errors.AsType[*json.MarshalerError](err); ok {
 				err = merr.Err
 			}
-			return nil, &json.MarshalerError{Type: reflect.TypeOf(obj), Err: err}
+			return nil, false, &json.MarshalerError{Type: reflect.TypeOf(obj), Err: err}
 		}
-		return json.RawMessage(data), nil
+		return json.RawMessage(data), false, nil
 	}
 	data, err := jsonMarshal(obj)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return json.RawMessage(data), nil
+	return json.RawMessage(data), false, nil
 }
 
 // jsonMarshal marshals obj to JSON like json.Marshal but without HTML escaping.
@@ -306,10 +316,12 @@ func jsonMarshal(obj any) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// encodeResult writes the envelope around the encoded result, so a large
-// result is not copied again. It reports false when the caller must encode.
+// encodeResult writes the envelope around a result that NewResponse took
+// from MarshalJSON as is, so a large result is not copied again. Other
+// results keep the generic encoding. It reports false when the caller must
+// encode.
 func encodeResult(resp *Response) ([]byte, bool) {
-	if resp.Error != nil || resp.ID.value == nil || len(resp.Result) == 0 || !validForWire(resp.Result) {
+	if !resp.resultForWire || resp.Error != nil || resp.ID.value == nil || len(resp.Result) == 0 {
 		return nil, false
 	}
 	id, err := jsonMarshal(resp.ID.value)

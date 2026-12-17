@@ -23,38 +23,54 @@ func encodeGeneric(t *testing.T, msg Message) []byte {
 	return data
 }
 
+// newResponse is NewResponse that fails the test on an error.
+func newResponse(t *testing.T, id ID, result any) *Response {
+	t.Helper()
+	resp, err := NewResponse(id, result, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
 func TestEncodeMessageResult(t *testing.T) {
+	type plain struct {
+		A int `json:"a"`
+	}
 	// want is empty when EncodeMessage must fall back to the generic encoding.
 	for _, tc := range []struct {
 		name string
-		resp *Response
+		resp func(*testing.T) *Response
 		want string
 	}{
-		{"int id", &Response{ID: Int64ID(7), Result: json.RawMessage(`{"a":1}`)}, `{"jsonrpc":"2.0","id":7,"result":{"a":1}}`},
-		{"string id", &Response{ID: StringID(`a"<&>`), Result: json.RawMessage(`[1,"x"]`)}, `{"jsonrpc":"2.0","id":"a\"<&>","result":[1,"x"]}`},
-		{"escapes kept", &Response{ID: Int64ID(1), Result: json.RawMessage(`{"t":"a\"b\\c<d é"}`)}, `{"jsonrpc":"2.0","id":1,"result":{"t":"a\"b\\c<d é"}}`},
-		{"spaces and tabs kept", &Response{ID: Int64ID(1), Result: json.RawMessage("{ \"a\":\t1 }")}, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{ \"a\":\t1 }}"},
-		{"raw U+2028 kept", &Response{ID: Int64ID(1), Result: json.RawMessage("{\"t\":\"a\u2028b\"}")}, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"t\":\"a\u2028b\"}}"},
-		{"scalar", &Response{ID: Int64ID(1), Result: json.RawMessage(`null`)}, `{"jsonrpc":"2.0","id":1,"result":null}`},
-		{"newline", &Response{ID: Int64ID(1), Result: json.RawMessage("{\n  \"a\": 1\n}")}, ""},
-		{"carriage return", &Response{ID: Int64ID(1), Result: json.RawMessage("{\r\"a\":1}")}, ""},
-		{"error", &Response{ID: Int64ID(1), Error: errors.New("boom")}, ""},
-		{"no id", &Response{Result: json.RawMessage(`{}`)}, ""},
-		{"no result", &Response{ID: Int64ID(1)}, ""},
+		{"int id", func(t *testing.T) *Response { return newResponse(t, Int64ID(7), rawMarshaler(`{"a":1}`)) }, `{"jsonrpc":"2.0","id":7,"result":{"a":1}}`},
+		{"string id", func(t *testing.T) *Response { return newResponse(t, StringID(`a"<&>`), rawMarshaler(`[1,"x"]`)) }, `{"jsonrpc":"2.0","id":"a\"<&>","result":[1,"x"]}`},
+		{"escapes kept", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), rawMarshaler(`{"t":"a\"b\\c<d é"}`)) }, `{"jsonrpc":"2.0","id":1,"result":{"t":"a\"b\\c<d é"}}`},
+		{"spaces and tabs kept", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), rawMarshaler("{ \"a\":\t1 }")) }, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{ \"a\":\t1 }}"},
+		{"raw U+2028 kept", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), rawMarshaler("{\"t\":\"a\u2028b\"}")) }, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"t\":\"a\u2028b\"}}"},
+		{"scalar", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), rawMarshaler(`null`)) }, `{"jsonrpc":"2.0","id":1,"result":null}`},
+		{"newline", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), rawMarshaler("{\n  \"a\": 1\n}")) }, ""},
+		{"carriage return", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), rawMarshaler("{\r\"a\":1}")) }, ""},
+		{"struct", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), plain{A: 1}) }, ""},
+		{"raw message", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), json.RawMessage(`{"a":1}`)) }, ""},
+		{"built by hand", func(*testing.T) *Response { return &Response{ID: Int64ID(1), Result: json.RawMessage("{ \"a\": 1 }")} }, ""},
+		{"error", func(*testing.T) *Response { return &Response{ID: Int64ID(1), Error: errors.New("boom")} }, ""},
+		{"no id", func(t *testing.T) *Response { return newResponse(t, ID{}, rawMarshaler(`{}`)) }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := EncodeMessage(tc.resp)
+			resp := tc.resp(t)
+			got, err := EncodeMessage(resp)
 			if err != nil {
 				t.Fatal(err)
 			}
 			want := tc.want
 			if want == "" {
-				want = string(encodeGeneric(t, tc.resp))
+				want = string(encodeGeneric(t, resp))
 			}
 			if string(got) != want {
 				t.Errorf("EncodeMessage = %s\nwant           %s", got, want)
 			}
-			if _, ok := encodeResult(tc.resp); ok != (tc.want != "") {
+			if _, ok := encodeResult(resp); ok != (tc.want != "") {
 				t.Errorf("encodeResult took the shortcut = %v, want %v", ok, tc.want != "")
 			}
 		})
@@ -169,7 +185,7 @@ func TestMarshalToRawEmptyMarshalerOutput(t *testing.T) {
 }
 
 func TestEncodeMessageResultLeavesRoomForNewline(t *testing.T) {
-	data, err := EncodeMessage(&Response{ID: Int64ID(1), Result: json.RawMessage(`{"a":1}`)})
+	data, err := EncodeMessage(newResponse(t, Int64ID(1), rawMarshaler(`{"a":1}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
