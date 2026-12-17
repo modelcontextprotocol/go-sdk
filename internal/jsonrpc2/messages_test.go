@@ -53,6 +53,21 @@ func TestEncodeMessageResult(t *testing.T) {
 		{"carriage return", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), rawMarshaler("{\r\"a\":1}")) }, ""},
 		{"struct", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), plain{A: 1}) }, ""},
 		{"raw message", func(t *testing.T) *Response { return newResponse(t, Int64ID(1), json.RawMessage(`{"a":1}`)) }, ""},
+		{"result replaced", func(t *testing.T) *Response {
+			resp := newResponse(t, Int64ID(1), rawMarshaler(`{"a":1}`))
+			resp.Result = json.RawMessage("{\n  \"a\": 1\n}")
+			return resp
+		}, ""},
+		{"result resliced", func(t *testing.T) *Response {
+			resp := newResponse(t, Int64ID(1), rawMarshaler(`[1,2] `))
+			resp.Result = resp.Result[:5]
+			return resp
+		}, ""},
+		{"copy with result replaced", func(t *testing.T) *Response {
+			c := *newResponse(t, Int64ID(1), rawMarshaler(`{"a":1}`))
+			c.Result = json.RawMessage(`{ "b": 2 }`)
+			return &c
+		}, ""},
 		{"built by hand", func(*testing.T) *Response { return &Response{ID: Int64ID(1), Result: json.RawMessage("{ \"a\": 1 }")} }, ""},
 		{"error", func(*testing.T) *Response { return &Response{ID: Int64ID(1), Error: errors.New("boom")} }, ""},
 		{"no id", func(t *testing.T) *Response { return newResponse(t, ID{}, rawMarshaler(`{}`)) }, ""},

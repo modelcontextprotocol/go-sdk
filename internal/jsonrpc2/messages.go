@@ -89,9 +89,10 @@ type Response struct {
 	// Extra is additional information that does not appear on the wire. It can be
 	// used to pass information from the underlying transport to the application.
 	Extra any
-	// resultForWire is set when Result is a MarshalJSON output that
-	// validForWire accepted, so EncodeMessage can write it as is.
-	resultForWire bool
+	// wireResult is Result as NewResponse took it from MarshalJSON and
+	// validForWire accepted it. EncodeMessage writes Result as is only while
+	// Result is still this slice.
+	wireResult json.RawMessage
 }
 
 // StringID creates a new string request identifier.
@@ -133,7 +134,11 @@ func (msg *Request) marshal(to *wireCombined) {
 // supplied. If err is set result may be ignored.
 func NewResponse(id ID, result any, rerr error) (*Response, error) {
 	r, forWire, merr := marshalResult(result)
-	return &Response{ID: id, Result: r, Error: rerr, resultForWire: forWire}, merr
+	resp := &Response{ID: id, Result: r, Error: rerr}
+	if forWire {
+		resp.wireResult = r
+	}
+	return resp, merr
 }
 
 func (msg *Response) marshal(to *wireCombined) {
@@ -321,7 +326,7 @@ func jsonMarshal(obj any) ([]byte, error) {
 // results keep the generic encoding. It reports false when the caller must
 // encode.
 func encodeResult(resp *Response) ([]byte, bool) {
-	if !resp.resultForWire || resp.Error != nil || resp.ID.value == nil || len(resp.Result) == 0 {
+	if !sameSlice(resp.Result, resp.wireResult) || resp.Error != nil || resp.ID.value == nil {
 		return nil, false
 	}
 	id, err := jsonMarshal(resp.ID.value)
@@ -341,6 +346,12 @@ func encodeResult(resp *Response) ([]byte, bool) {
 	data = append(data, resp.Result...)
 	data = append(data, tail...)
 	return data, true
+}
+
+// sameSlice reports whether a and b are the same non-empty slice, so a
+// Result that was replaced after NewResponse is checked again.
+func sameSlice(a, b json.RawMessage) bool {
+	return len(a) > 0 && len(a) == len(b) && &a[0] == &b[0]
 }
 
 // validForWire reports whether data is valid JSON with no line break, which
