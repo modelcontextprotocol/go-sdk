@@ -638,6 +638,38 @@ func TestClientCachesOnlyCacheableResults(t *testing.T) {
 	}
 }
 
+func TestToolsCacheLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var cs ClientSession
+		for i := range maxCacheEntries {
+			name := fmt.Sprintf("tool%d", i)
+			cs.toolsCache.put(name, &ListToolsResult{
+				Cacheable: Cacheable{TTLMs: 1},
+				Tools:     []*Tool{{Name: name}},
+			})
+			time.Sleep(time.Millisecond)
+		}
+
+		cs.toolsCache.put("tool1", &ListToolsResult{Tools: []*Tool{{Name: "updated"}}})
+		if got := len(cs.toolsCache.cachedValues); got != maxCacheEntries {
+			t.Errorf("cache holds %d entries after replacing a page, want %d", got, maxCacheEntries)
+		}
+
+		cs.toolsCache.put("new", &ListToolsResult{Tools: []*Tool{{Name: "new"}}})
+		if got := len(cs.toolsCache.cachedValues); got != maxCacheEntries {
+			t.Errorf("cache holds %d entries after adding a page, want %d", got, maxCacheEntries)
+		}
+		if cs.lookupTool("tool0") != nil {
+			t.Error("cache kept the oldest page")
+		}
+		for _, name := range []string{"tool2", "updated", "new"} {
+			if cs.lookupTool(name) == nil {
+				t.Errorf("lookupTool(%q) missed a retained tool", name)
+			}
+		}
+	})
+}
+
 func TestMethodCachePutCacheable(t *testing.T) {
 	result := func(ttlMs int) *ReadResourceResult {
 		return &ReadResourceResult{Cacheable: Cacheable{TTLMs: ttlMs}}
