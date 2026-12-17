@@ -1848,7 +1848,7 @@ func (ss *ServerSession) updateState(mut func(*ServerSessionState)) {
 	mut(&ss.state)
 	copy := ss.state
 	ss.mu.Unlock()
-	if c, ok := ss.mcpConn.(serverConnection); ok {
+	if c, ok := unwrapConn[serverConnection](ss.mcpConn); ok {
 		c.serverSessionUpdated(copy)
 	}
 }
