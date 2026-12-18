@@ -605,6 +605,14 @@ func TestToolResultContent_MarshalJSON(t *testing.T) {
 			want: `{"type":"tool_result","toolUseId":"tool_123","content":[{"type":"text","text":"42"}]}`,
 		},
 		{
+			name: "resource link with an empty name",
+			content: &ToolResultContent{
+				ToolUseID: "tool_123",
+				Content:   []Content{&ResourceLink{URI: "file:///reports/q3.pdf"}},
+			},
+			want: `{"type":"tool_result","toolUseId":"tool_123","content":[{"type":"resource_link","uri":"file:///reports/q3.pdf","name":""}]}`,
+		},
+		{
 			name: "tool result with error",
 			content: &ToolResultContent{
 				ToolUseID: "tool_456",
@@ -1222,6 +1230,21 @@ func TestInputRequestMapJSON(t *testing.T) {
 			t.Error("Unmarshal succeeded, want an error for a null input request")
 		}
 	})
+
+	// roots/list params are optional, so a request without them must not fail
+	// decoding the whole result.
+	for _, params := range []string{``, `,"params":null`} {
+		t.Run("roots/list without params"+params, func(t *testing.T) {
+			var got CallToolResult
+			data := `{"content":[],"inputRequests":{"r1":{"method":"roots/list"` + params + `}}}`
+			if err := json.Unmarshal([]byte(data), &got); err != nil {
+				t.Fatalf("Unmarshal(%s) = %v, want nil", data, err)
+			}
+			if p, ok := got.InputRequests["r1"].(*ListRootsParams); !ok || p == nil {
+				t.Errorf("InputRequests[r1] = %#v, want non-nil *ListRootsParams", got.InputRequests["r1"])
+			}
+		})
+	}
 }
 
 func TestInputResponseMapJSON(t *testing.T) {

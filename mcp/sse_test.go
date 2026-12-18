@@ -2,6 +2,8 @@
 // Use of this source code is governed by an MIT-style
 // license that can be found in the LICENSE file.
 
+//lint:file-ignore SA1019 tests exercise the deprecated 2024-11-05 HTTP+SSE transport.
+
 package mcp
 
 import (

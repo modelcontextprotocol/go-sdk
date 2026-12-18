@@ -58,9 +58,12 @@ func TestValidateRequestMeta(t *testing.T) {
 		name            string
 		method          string
 		params          any
+		supported       []string // defaults to supportedProtocolVersions
 		wantUsesNew     bool
 		wantLogLevel    LoggingLevel
+		wantErrCode     int64 // defaults to jsonrpc.CodeInvalidParams when wantErrContains != ""
 		wantErrContains string
+		wantRequested   string
 	}{
 		{
 			name:        "no params: old protocol",
@@ -164,10 +167,7 @@ func TestValidateRequestMeta(t *testing.T) {
 			wantUsesNew: false,
 		},
 		{
-			// An unsupported version sorting below 2026-07-28 is still a
-			// new-protocol request, so that the caller can answer it with
-			// CodeUnsupportedProtocolVersion.
-			name:   "unsupported version: new protocol",
+			name:   "unsupported version: rejected directly",
 			method: methodCallTool,
 			params: map[string]any{
 				"_meta": map[string]any{
@@ -177,12 +177,15 @@ func TestValidateRequestMeta(t *testing.T) {
 				},
 				"name": "x",
 			},
-			wantUsesNew: true,
+			wantUsesNew:     false,
+			wantErrCode:     CodeUnsupportedProtocolVersion,
+			wantErrContains: "unsupported protocol version",
+			wantRequested:   "1900-01-01",
 		},
 		{
-			// The triple is defined by a revision the SDK does not know, so an
+			// The triple is defined by a revision the server does not support, so an
 			// unsupported version is reported without validating the rest of it.
-			name:   "unsupported version missing clientCapabilities: new protocol",
+			name:   "unsupported version missing clientCapabilities: rejected directly",
 			method: methodCallTool,
 			params: map[string]any{
 				"_meta": map[string]any{
@@ -190,7 +193,26 @@ func TestValidateRequestMeta(t *testing.T) {
 				},
 				"name": "x",
 			},
-			wantUsesNew: true,
+			wantUsesNew:     false,
+			wantErrCode:     CodeUnsupportedProtocolVersion,
+			wantErrContains: "unsupported protocol version",
+			wantRequested:   "1900-01-01",
+		},
+		{
+			name:      "excluded modern version: rejected directly",
+			method:    methodCallTool,
+			supported: []string{protocolVersion20251125},
+			params: map[string]any{
+				"_meta": map[string]any{
+					MetaKeyProtocolVersion:    protocolVersion20260728,
+					MetaKeyClientCapabilities: map[string]any{},
+				},
+				"name": "x",
+			},
+			wantUsesNew:     false,
+			wantErrCode:     CodeUnsupportedProtocolVersion,
+			wantErrContains: "unsupported protocol version",
+			wantRequested:   protocolVersion20260728,
 		},
 		{
 			name:   "new protocol with logLevel",
@@ -237,7 +259,11 @@ func TestValidateRequestMeta(t *testing.T) {
 			}
 			req := &jsonrpc.Request{Method: tc.method, Params: raw, ID: id}
 
-			vmeta, err := validateRequestMeta(req)
+			supported := tc.supported
+			if supported == nil {
+				supported = supportedProtocolVersions
+			}
+			vmeta, err := validateRequestMeta(req, supported)
 			usesNew := vmeta != nil && vmeta.usesNewProtocol
 			if usesNew != tc.wantUsesNew {
 				t.Errorf("usesNewProtocol = %v, want %v", usesNew, tc.wantUsesNew)
@@ -258,11 +284,27 @@ func TestValidateRequestMeta(t *testing.T) {
 			if !errors.As(err, &jerr) {
 				t.Fatalf("expected *jsonrpc.Error, got %T: %v", err, err)
 			}
-			if jerr.Code != jsonrpc.CodeInvalidParams {
-				t.Errorf("error code = %d, want %d", jerr.Code, jsonrpc.CodeInvalidParams)
+			wantCode := tc.wantErrCode
+			if wantCode == 0 {
+				wantCode = jsonrpc.CodeInvalidParams
+			}
+			if jerr.Code != wantCode {
+				t.Errorf("error code = %d, want %d", jerr.Code, wantCode)
 			}
 			if !strings.Contains(jerr.Message, tc.wantErrContains) {
 				t.Errorf("error message %q does not contain %q", jerr.Message, tc.wantErrContains)
+			}
+			if tc.wantRequested != "" {
+				var data UnsupportedProtocolVersionData
+				if err := json.Unmarshal(jerr.Data, &data); err != nil {
+					t.Fatalf("unmarshal error data: %v", err)
+				}
+				if data.Requested != tc.wantRequested {
+					t.Errorf("data.Requested = %q, want %q", data.Requested, tc.wantRequested)
+				}
+				if diff := cmp.Diff(supported, data.Supported); diff != "" {
+					t.Errorf("data.Supported mismatch (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}
@@ -360,6 +402,103 @@ func TestServerRequest_PerRequestAccessors_Empty(t *testing.T) {
 	}
 	if got := req.ClientCapabilities(); got != nil {
 		t.Errorf("ClientCapabilities = %+v, want nil", got)
+	}
+}
+
+// TestServerRequest_ProtocolVersion_FallbackMatrix characterizes every state
+// the non-_meta fallback path of ServerRequest.ProtocolVersion() can be in.
+// A ServerSession can carry InitializeParams.ProtocolVersion (declared by
+// the client), NegotiatedProtocolVersion (what the server accepted), both,
+// or neither. The accessor must report the negotiated version in force, so
+// the three cases where declared and negotiated diverge (or declared is
+// missing) are regression guards for mixed-version handlers that read the
+// accessor from middleware or tool-availability code.
+func TestServerRequest_ProtocolVersion_FallbackMatrix(t *testing.T) {
+	tests := []struct {
+		name          string
+		declared      string // InitializeParams.ProtocolVersion
+		negotiated    string // NegotiatedProtocolVersion
+		paramsPresent bool   // force InitializeParams non-nil with empty version
+		sessionNil    bool
+		want          string
+	}{
+		{
+			// Handshake capped the client down to an older version. The server
+			// honored 2025-11-25 even though the client declared 2026-07-28.
+			// The accessor must report the version in force, not the declared.
+			name:       "declared_higher_negotiated_lower",
+			declared:   protocolVersion20260728,
+			negotiated: protocolVersion20251125,
+			want:       protocolVersion20251125,
+		},
+		{
+			// Caller-supplied State with only negotiated populated (resumption
+			// from stored state, or a custom bootstrap). InitializeParams nil.
+			name:       "initialize_params_nil_negotiated_set",
+			negotiated: protocolVersion20260728,
+			want:       protocolVersion20260728,
+		},
+		{
+			// InitializeParams is non-nil but its ProtocolVersion field is
+			// empty (truncated save, mid-negotiation state), while Negotiated
+			// is set. Older behavior stopped at the non-nil InitializeParams
+			// and returned "" without consulting Negotiated.
+			name:          "initialize_params_present_but_version_empty",
+			paramsPresent: true,
+			negotiated:    protocolVersion20260728,
+			want:          protocolVersion20260728,
+		},
+		{
+			// Session recorded no NegotiatedProtocolVersion but the handshake
+			// did capture InitializeParams (older release path). Declared
+			// value is the only signal available.
+			name:     "declared_set_negotiated_empty",
+			declared: protocolVersion20251125,
+			want:     protocolVersion20251125,
+		},
+		{
+			// Steady state: client declared the current version and the
+			// server accepted it unchanged.
+			name:       "declared_and_negotiated_equal",
+			declared:   protocolVersion20260728,
+			negotiated: protocolVersion20260728,
+			want:       protocolVersion20260728,
+		},
+		{
+			// Neither declared nor negotiated carry a value. The accessor
+			// must not fabricate one.
+			name: "both_empty",
+			want: "",
+		},
+		{
+			// The request has no session at all (a handler built from raw
+			// parts, a test fixture). The accessor must not panic.
+			name:       "session_nil",
+			sessionNil: true,
+			want:       "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var ss *ServerSession
+			if !tc.sessionNil {
+				ss = &ServerSession{}
+				if tc.declared != "" || tc.paramsPresent {
+					ss.state.InitializeParams = &InitializeParams{
+						ProtocolVersion: tc.declared,
+					}
+				}
+				ss.state.NegotiatedProtocolVersion = tc.negotiated
+			}
+			req := &ServerRequest[*CallToolParamsRaw]{
+				Session: ss,
+				Params:  &CallToolParamsRaw{Name: "x"},
+			}
+			if got := req.ProtocolVersion(); got != tc.want {
+				t.Errorf("ProtocolVersion() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -593,6 +594,121 @@ func TestIOConnFrameCap(t *testing.T) {
 	}
 }
 
+// TestIOConnFrameCapIgnoresReadBoundaries checks that whether a message fits
+// within the frame cap depends only on the message, not on how the reader
+// splits the stream or on what the decoder read ahead while decoding the
+// message before it.
+func TestIOConnFrameCapIgnoresReadBoundaries(t *testing.T) {
+	const limit = 128
+	chunks := []int{1, 2, 3, 7, 64, limit - 1, limit, limit + 1, 1 << 16}
+	tests := []struct {
+		name   string
+		frames []capFrame
+	}{
+		{"first message at the cap", []capFrame{{"", limit}}},
+		{"first message over the cap", []capFrame{{"", limit + 1}}},
+		{"message at the cap after a short one", []capFrame{{"", 50}, {"\n", limit}}},
+		{"message over the cap after a short one", []capFrame{{"", 50}, {"\n", limit + 1}}},
+		{"CRLF counts toward the next message", []capFrame{{"", 50}, {"\r\n", limit}, {"\r\n", limit + 1}}},
+		{"blank lines count toward the next message", []capFrame{{"", 50}, {"\n\n\n", limit}, {"\n\n", limit + 1}}},
+		{"each message has the whole cap", []capFrame{{"", limit}, {"\n", limit}, {"\n", limit}, {"\n", limit}}},
+		{"short messages then one over the cap", []capFrame{{"", 50}, {"\n", 50}, {"\n", 50}, {"\n", limit + 1}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkFrameCap(t, limit, tt.frames, chunks)
+		})
+	}
+}
+
+func FuzzIOConnFrameCap(f *testing.F) {
+	f.Add(uint8(64), uint8(0), []byte{0, 1, 2, 3})
+	f.Add(uint8(0), uint8(63), []byte{4, 255, 17, 200, 9})
+	f.Add(uint8(255), uint8(255), []byte{252, 253, 254, 255})
+	f.Fuzz(func(t *testing.T, limitByte, chunkByte uint8, layout []byte) {
+		const maxFrames = 16
+		if len(layout) > maxFrames {
+			layout = layout[:maxFrames]
+		}
+		separators := []string{"\n", "\r\n", "\n\n", "\r\n\r\n"}
+		frames := make([]capFrame, len(layout))
+		for i, b := range layout {
+			sep := separators[b%4]
+			if i == 0 {
+				sep = ""
+			}
+			frames[i] = capFrame{sep, len(sep) + len(capMessage("")) + 5*int(b/4)}
+		}
+		checkFrameCap(t, 64+int(limitByte), frames, []int{1, 1 + int(chunkByte), 1 << 16})
+	})
+}
+
+// A capFrame describes a message in a stream given to the frame cap.
+type capFrame struct {
+	sep  string // line terminators before the message
+	size int    // bytes the cap counts: len(sep) plus the message
+}
+
+// capMessage returns a JSON-RPC notification carrying pad.
+func capMessage(pad string) string {
+	return `{"jsonrpc":"2.0","method":"m","params":{"p":"` + pad + `"}}`
+}
+
+// checkFrameCap reads the stream described by frames, splitting it into
+// reads of each of the chunk sizes in turn, and checks that the connection
+// delivers exactly the leading messages whose size is at most limit.
+func checkFrameCap(t *testing.T, limit int, frames []capFrame, chunks []int) {
+	t.Helper()
+	var b strings.Builder
+	for _, f := range frames {
+		pad := f.size - len(f.sep) - len(capMessage(""))
+		if pad < 0 {
+			t.Fatalf("frame size %d is too small for a message after %q", f.size, f.sep)
+		}
+		b.WriteString(f.sep)
+		b.WriteString(capMessage(strings.Repeat("x", pad)))
+	}
+	b.WriteString("\n")
+	stream := b.String()
+
+	want, wantErr := 0, io.EOF
+	for want < len(frames) && frames[want].size <= limit {
+		want++
+	}
+	if want < len(frames) {
+		wantErr = errFrameTooLarge
+	}
+	for _, chunk := range chunks {
+		r := &chunkReader{r: strings.NewReader(stream), n: chunk}
+		tr := newIOConnLimited(rwc{rc: io.NopCloser(r)}, limit)
+		got := 0
+		var err error
+		for {
+			if _, err = tr.Read(context.Background()); err != nil {
+				break
+			}
+			got++
+		}
+		tr.Close()
+		if got != want || !errors.Is(err, wantErr) {
+			t.Errorf("reading %d bytes at a time: got %d messages, then %v; want %d, then %v", chunk, got, err, want, wantErr)
+		}
+	}
+}
+
+// chunkReader returns at most n bytes from each Read.
+type chunkReader struct {
+	r io.Reader
+	n int
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(p) > r.n {
+		p = p[:r.n]
+	}
+	return r.r.Read(p)
+}
+
 // TestIOConnDropResponse checks that ioConn discards the response to a call
 // the peer cancelled on a session using protocol version 2026-07-28 or later,
 // and still sends it on earlier versions.
@@ -645,25 +761,33 @@ func TestIOConnDropResponse(t *testing.T) {
 	}
 }
 
-// TestLoggingTransportServerBatchRejection verifies that wrapping a stdio-style
-// transport in a LoggingTransport (as examples/server/{everything,memory,
-// sequentialthinking} do) does not change what the server accepts: once a
-// session has negotiated 2025-06-18 or later, a JSON-RPC batch must be rejected
-// (see TestIOConnRead "batching new protocol") whether or not the connection
-// is wrapped.
-func TestLoggingTransportServerBatchRejection(t *testing.T) {
-	for _, wrap := range []bool{false, true} {
-		name := "plain"
-		if wrap {
-			name = "logging"
-		}
+// wrappedTransport models a wrapper outside this package (issue #1516).
+type wrappedTransport struct{ Transport }
+
+func (t wrappedTransport) Connect(ctx context.Context) (Connection, error) {
+	c, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return wrappedConn{c}, nil
+}
+
+type wrappedConn struct{ Connection }
+
+func (c wrappedConn) Unwrap() Connection { return c.Connection }
+
+func TestIOConnServerBatchRejection(t *testing.T) {
+	for _, name := range []string{"plain", "logging", "wrapped"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			inR, inW := io.Pipe()   // test -> server stdin
 			outR, outW := io.Pipe() // server stdout -> test
 			var tr Transport = &IOTransport{Reader: inR, Writer: outW}
-			if wrap {
+			switch name {
+			case "logging":
 				tr = &LoggingTransport{Transport: tr, Writer: io.Discard}
+			case "wrapped":
+				tr = wrappedTransport{tr}
 			}
 			s := NewServer(testImpl, nil)
 			ss, err := s.Connect(ctx, tr, nil)
@@ -731,7 +855,7 @@ func TestIOConnCancelledCallGetsNoResponse(t *testing.T) {
 	})
 	serverT, clientT := NewInMemoryTransports()
 	var log safeBuffer
-	ss, err := server.Connect(ctx, &LoggingTransport{Transport: serverT, Writer: &log}, nil)
+	ss, err := server.Connect(ctx, &LoggingTransport{Transport: wrappedTransport{serverT}, Writer: &log}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -804,88 +928,48 @@ func TestIOConnCancelledCallGetsNoResponse(t *testing.T) {
 	awaitResponse(3)
 }
 
-// droppingConn is a Connection that records the ids it was told will receive
-// no response. It implements [jsonrpc2.ResponseDropper]; plainConn, below,
-// deliberately does not.
-type droppingConn struct {
-	dropped []jsonrpc.ID
-}
-
-func (c *droppingConn) SessionID() string                             { return "" }
-func (c *droppingConn) Read(context.Context) (jsonrpc.Message, error) { return nil, io.EOF }
-func (c *droppingConn) Write(context.Context, jsonrpc.Message) error  { return nil }
-func (c *droppingConn) Close() error                                  { return nil }
-func (c *droppingConn) DropResponse(id jsonrpc.ID)                    { c.dropped = append(c.dropped, id) }
-
-// plainConn is a Connection that holds no per-call state, so it implements no
-// ResponseDropper.
-type plainConn struct{}
-
-func (plainConn) SessionID() string                             { return "" }
-func (plainConn) Read(context.Context) (jsonrpc.Message, error) { return nil, io.EOF }
-func (plainConn) Write(context.Context, jsonrpc.Message) error  { return nil }
-func (plainConn) Close() error                                  { return nil }
-
-// TestLoggingConnDropResponse checks that wrapping a transport for logging
-// does not lose the "this call gets no response" signal: loggingConn is the
-// one Connection wrapper here, and it used to leave the POST stream open.
-func TestLoggingConnDropResponse(t *testing.T) {
-	t.Run("forwards to a delegate that drops responses", func(t *testing.T) {
-		delegate := &droppingConn{}
-		var conn Connection = &loggingConn{delegate: delegate, w: io.Discard}
-
-		dropper, ok := conn.(jsonrpc2.ResponseDropper)
-		if !ok {
-			t.Fatal("loggingConn does not implement jsonrpc2.ResponseDropper, so a cancelled call's response is never dropped")
+func TestWrappedConnPropagatesCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		tr := &StreamableServerTransport{Stateless: true, shouldPropagateCancellation: true}
+		wrapped := wrappedTransport{&LoggingTransport{Transport: tr, Writer: io.Discard}}
+		ss, err := NewServer(testImpl, nil).Connect(ctx, wrapped, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		dropper.DropResponse(jsonrpc.ID{})
-		if len(delegate.dropped) != 1 {
-			t.Errorf("the delegate was told about %d dropped responses, want 1", len(delegate.dropped))
+		defer ss.Close()
+
+		cancel()
+		synctest.Wait()
+		select {
+		case <-tr.connection.done:
+		default:
+			t.Error("connection stayed open after its context was cancelled")
 		}
 	})
-
-	t.Run("does nothing for a delegate that does not", func(t *testing.T) {
-		conn := &loggingConn{delegate: plainConn{}, w: io.Discard}
-		conn.DropResponse(jsonrpc.ID{})
-	})
 }
 
-// optionalConn is a Connection implementing every optional connection
-// interface, recording the calls it receives.
-type optionalConn struct {
-	Connection
-	clientState *clientSessionState
-	serverState *ServerSessionState
-}
+type droppingConn struct{ wrappedConn }
 
-func (c *optionalConn) clientSessionUpdated(s clientSessionState) { c.clientState = &s }
-func (c *optionalConn) serverSessionUpdated(s ServerSessionState) { c.serverState = &s }
-func (c *optionalConn) propagateCancellation() bool               { return true }
+func (*droppingConn) DropResponse(jsonrpc.ID) {}
 
-// TestLoggingConnForwardsOptionalInterfaces verifies that loggingConn forwards
-// the optional connection interfaces to its delegate, and is a no-op for a
-// delegate that implements none of them.
-func TestLoggingConnForwardsOptionalInterfaces(t *testing.T) {
-	delegate := &optionalConn{}
-	lc := &loggingConn{delegate: delegate, w: io.Discard}
+func TestUnwrapConn(t *testing.T) {
+	inner := &ioConn{}
+	outer := &droppingConn{wrappedConn{inner}}
+	conn := &loggingConn{delegate: outer}
 
-	lc.clientSessionUpdated(clientSessionState{InitializeResult: &InitializeResult{ProtocolVersion: protocolVersion20251125}})
-	if delegate.clientState == nil || delegate.clientState.InitializeResult.ProtocolVersion != protocolVersion20251125 {
-		t.Errorf("clientSessionUpdated was not forwarded: got %+v", delegate.clientState)
+	// Each interface is resolved independently, starting at the outermost layer.
+	if got, ok := unwrapConn[jsonrpc2.ResponseDropper](conn); !ok || got != outer {
+		t.Errorf("response dropper = %T, want outer connection", got)
 	}
-	lc.serverSessionUpdated(ServerSessionState{NegotiatedProtocolVersion: protocolVersion20251125})
-	if delegate.serverState == nil || delegate.serverState.NegotiatedProtocolVersion != protocolVersion20251125 {
-		t.Errorf("serverSessionUpdated was not forwarded: got %+v", delegate.serverState)
-	}
-	if !lc.propagateCancellation() {
-		t.Error("propagateCancellation() = false, want the delegate's true")
+	if got, ok := unwrapConn[serverConnection](conn); !ok || got != inner {
+		t.Errorf("server connection = %T, want inner connection", got)
 	}
 
-	plain := &loggingConn{delegate: struct{ Connection }{}, w: io.Discard}
-	plain.clientSessionUpdated(clientSessionState{})
-	plain.serverSessionUpdated(ServerSessionState{})
-	if plain.propagateCancellation() {
-		t.Error("propagateCancellation() = true for a delegate without the interface, want false")
+	opaque := struct{ Connection }{inner}
+	if got, ok := unwrapConn[jsonrpc2.ResponseDropper](wrappedConn{opaque}); ok || got != nil {
+		t.Errorf("found %T through a wrapper without Unwrap", got)
 	}
 }
 
@@ -937,4 +1021,111 @@ func TestIOConnCanceledQueuedWrite(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestIOConnDuplicateInFlightRequestID verifies that reusing an in-flight
+// request ID on an ioConn transport returns a -32600 JSON-RPC error with the
+// ID omitted, and that an SDK reader decodes it without disrupting the
+// original in-flight call or the session.
+func TestIOConnDuplicateInFlightRequestID(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	server := NewServer(testImpl, nil)
+	AddTool(server, &Tool{Name: "slow"}, func(ctx context.Context, _ *CallToolRequest, _ struct{}) (*CallToolResult, any, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+		return &CallToolResult{Content: []Content{&TextContent{Text: "done"}}}, nil, nil
+	})
+
+	serverT, clientT := NewInMemoryTransports()
+	ss, err := server.Connect(ctx, serverT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConn, err := clientT.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	defer clientConn.Close()
+
+	send := func(msg jsonrpc.Message) {
+		t.Helper()
+		if err := clientConn.Write(ctx, msg); err != nil {
+			t.Fatalf("Write(%+v): %v", msg, err)
+		}
+	}
+	readResp := func() *jsonrpc.Response {
+		t.Helper()
+		readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer readCancel()
+		msg, err := clientConn.Read(readCtx)
+		if err != nil {
+			t.Fatalf("Read(): %v", err)
+		}
+		resp, ok := msg.(*jsonrpc.Response)
+		if !ok {
+			t.Fatalf("Read() = %T, want *jsonrpc.Response", msg)
+		}
+		return resp
+	}
+
+	send(req(1, methodInitialize, &InitializeParams{
+		ProtocolVersion: protocolVersion20251125,
+		ClientInfo:      testImpl,
+	}))
+	if resp := readResp(); resp.ID != jsonrpc2.Int64ID(1) || resp.Error != nil {
+		t.Fatalf("unexpected initialize response: %+v", resp)
+	}
+	send(req(0, notificationInitialized, &InitializedParams{}))
+
+	slowCall := req(5, methodCallTool, &CallToolParams{Name: "slow"})
+	send(slowCall)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for slow tool to start")
+	}
+
+	// Send a second call reusing id 5 while the first is still running.
+	send(slowCall)
+
+	dupResp := readResp()
+	if dupResp.ID.IsValid() {
+		t.Errorf("duplicate-ID error response ID = %v, want omitted", dupResp.ID.Raw())
+	}
+	if len(dupResp.Result) > 0 {
+		t.Errorf("duplicate-ID error response has result %s, want none", dupResp.Result)
+	}
+	var jerr *jsonrpc.Error
+	if !errors.As(dupResp.Error, &jerr) || jerr.Code != jsonrpc.CodeInvalidRequest {
+		t.Errorf("duplicate-ID error = %v, want code %d", dupResp.Error, jsonrpc.CodeInvalidRequest)
+	}
+
+	// Let the original call finish and verify the SDK reader still processes its response.
+	close(release)
+	origResp := readResp()
+	if origResp.ID != jsonrpc2.Int64ID(5) || origResp.Error != nil || !strings.Contains(string(origResp.Result), `"done"`) {
+		t.Fatalf("unexpected response for original call: %+v (result=%s)", origResp, origResp.Result)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("slow tool called %d times, want 1", got)
+	}
+
+	// Verify the session is still healthy and id 5 can now be reused sequentially.
+	send(req(5, methodPing, &PingParams{}))
+	if resp := readResp(); resp.ID != jsonrpc2.Int64ID(5) || resp.Error != nil {
+		t.Fatalf("unexpected ping response after reuse: %+v", resp)
+	}
 }

@@ -31,17 +31,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
-// nowrapinvalidparams is a compatibility parameter that restores the previous
-// behavior of [methodInfo.unmarshalParams]. When unset (the default), a
-// params-decoding failure is wrapped with [jsonrpc2.ErrInvalidParams] so the
-// wire response carries error code -32602 ("invalid params") rather than the
-// zero-value code 0. See:
-// https://github.com/modelcontextprotocol/go-sdk/issues/976#issuecomment-4829124838.
-//
-// See the documentation for the mcpgodebug package for instructions how to enable it.
-// The option will be removed in a future version of the SDK.
-var nowrapinvalidparams = mcpgodebug.Value("nowrapinvalidparams")
-
 // nointernalerrorcode is a compatibility parameter that restores the previous
 // behavior of [handleReceive]. When unset (the default), an error returned by
 // a request handler that carries no JSON-RPC error code is sent with code
@@ -367,13 +356,6 @@ func newMethodInfo[P paramsPtr[T], R Result, T any](flags methodFlags) methodInf
 			var p P
 			if m != nil {
 				if err := internaljson.Unmarshal(m, &p); err != nil {
-					// Legacy behavior: pre-fix versions surfaced this as a
-					// plain wrapped error, which caused the wire response to
-					// carry code 0 instead of -32602. Restore via
-					// MCPGODEBUG=nowrapinvalidparams=1.
-					if nowrapinvalidparams == "1" {
-						return nil, fmt.Errorf("unmarshaling %q into a %T: %w", m, p, err)
-					}
 					// Wrap jsonrpc2.ErrInvalidParams so toWireError surfaces
 					// code -32602 ("invalid params") while preserving the
 					// descriptive message.
@@ -452,8 +434,7 @@ const (
 // CodeResourceNotFound indicates that a requested resource could not be found.
 //
 // By default, the value is -32602 (Invalid Params), as specified in the
-// MCP specification (SEP-2164). To restore the pre-1.7.0 release behavior where the
-// error code was -32002, set MCPGODEBUG=customresnotfounderrcode=1.
+// MCP specification (SEP-2164).
 //
 // Deprecated: Use [jsonrpc.CodeInvalidParams] directly. This variable will be
 // removed in a future version.
@@ -640,21 +621,19 @@ type validatedMeta struct {
 
 // validateRequestMeta inspects a JSON-RPC request to detect whether it follows
 // the >= 2026-07-28 protocol via the `_meta` field.
-// If the request has no _meta, no protocolVersion in _meta, or a protocolVersion
-// naming a supported version that predates 2026-07-28, it returns a non-nil
-// validatedMeta with usesNewProtocol set to false, and a nil error: such a request
-// belongs to the initialize handshake.
-// If the protocolVersion names a version that is not supported at all, it returns
-// usesNewProtocol set to true with initializeParams carrying only that version, so
-// that the caller answers with [CodeUnsupportedProtocolVersion]. The rest of the
-// `_meta` triple is not validated in that case, since the revision defining it is
-// unknown.
-// Otherwise, it validates the presence of clientCapabilities in _meta. If it is
-// missing or invalid, it returns nil and a non-nil error. clientInfo is optional;
-// if present but invalid, an error is returned. Otherwise, it returns
-// usesNewProtocol set to true and the populated initializeParams.
-// Notifications always report usesNewProtocol false and never error.
-func validateRequestMeta(req *jsonrpc.Request) (*validatedMeta, error) {
+//
+// If the request is a notification, has no _meta, or has no protocolVersion in
+// _meta, it returns usesNewProtocol=false and a nil error.
+// If protocolVersion is not in supportedVersions, it returns a
+// [CodeUnsupportedProtocolVersion] error without validating the rest of the
+// `_meta` triple (since the revision defining it is unsupported).
+// If protocolVersion is a supported version predating 2026-07-28, it returns
+// usesNewProtocol=false and a nil error (the request belongs to the legacy
+// initialize handshake).
+// Otherwise, it validates clientCapabilities (required) and clientInfo
+// (optional) and returns usesNewProtocol=true with the populated
+// initializeParams.
+func validateRequestMeta(req *jsonrpc.Request, supportedVersions []string) (*validatedMeta, error) {
 	// SEP-2575 defines the `_meta` triple for calls only: NotificationParams
 	// declares `_meta` optional with no protocolVersion, so a notification
 	// neither selects the new protocol nor is discarded for carrying an
@@ -672,20 +651,19 @@ func validateRequestMeta(req *jsonrpc.Request) (*validatedMeta, error) {
 	if !ok || protocolVersion == "" {
 		return &validatedMeta{usesNewProtocol: false, initializeParams: nil}, nil
 	}
-	// Classify by membership rather than by ordering: a version the SDK does not
-	// know sorts arbitrarily against 2026-07-28, and one that sorts below it would
-	// be served as a legacy handshake instead of reaching the
-	// CodeUnsupportedProtocolVersion check in ServerSession.handle. The
-	// streamable handler already applies the same membership rule to the
-	// Mcp-Protocol-Version header.
-	supported := slices.Contains(supportedProtocolVersions, protocolVersion)
-	if supported && protocolVersion < protocolVersion20260728 {
-		return &validatedMeta{usesNewProtocol: false, initializeParams: nil}, nil
+	if !slices.Contains(supportedVersions, protocolVersion) {
+		data, _ := json.Marshal(UnsupportedProtocolVersionData{
+			Supported: supportedVersions,
+			Requested: protocolVersion,
+		})
+		return nil, &jsonrpc.Error{
+			Code:    CodeUnsupportedProtocolVersion,
+			Message: "unsupported protocol version",
+			Data:    data,
+		}
 	}
-	if !supported {
-		return &validatedMeta{usesNewProtocol: true, initializeParams: &InitializeParams{
-			ProtocolVersion: protocolVersion,
-		}}, nil
+	if protocolVersion < protocolVersion20260728 {
+		return &validatedMeta{usesNewProtocol: false, initializeParams: nil}, nil
 	}
 	var clientInfo *Implementation
 	if _, present := meta[MetaKeyClientInfo]; present {
@@ -813,8 +791,8 @@ func HasParams(req Request) bool {
 //
 // For requests following the >= 2026-07-28 protocol, the value is read from
 // the per-request `_meta` field. For older protocol requests, the value falls
-// back to the session-level [InitializeParams] established during the
-// initialize handshake.
+// back to the session's negotiated version, with the declared version from
+// [InitializeParams] as a last resort.
 func (r *ServerRequest[P]) ProtocolVersion() string {
 	if m := getRequestMeta(r); m != nil {
 		if v, ok := m[MetaKeyProtocolVersion].(string); ok {
@@ -822,9 +800,7 @@ func (r *ServerRequest[P]) ProtocolVersion() string {
 		}
 	}
 	if r.Session != nil {
-		if p := r.Session.InitializeParams(); p != nil {
-			return p.ProtocolVersion
-		}
+		return r.Session.protocolVersion()
 	}
 	return ""
 }

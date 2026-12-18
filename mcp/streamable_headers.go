@@ -35,18 +35,17 @@ const (
 
 func extractName(method string, params json.RawMessage) (string, bool) {
 	switch method {
-	case "tools/call":
-		var p CallToolParams
-		if err := internaljson.Unmarshal(params, &p); err == nil {
-			return p.Name, true
+	case "tools/call", "prompts/get":
+		var p struct {
+			Name string `json:"name"`
 		}
-	case "prompts/get":
-		var p GetPromptParams
 		if err := internaljson.Unmarshal(params, &p); err == nil {
 			return p.Name, true
 		}
 	case "resources/read":
-		var p ReadResourceParams
+		var p struct {
+			URI string `json:"uri"`
+		}
 		if err := internaljson.Unmarshal(params, &p); err == nil {
 			return p.URI, true
 		}
@@ -306,9 +305,20 @@ func filterValidTools(logger *slog.Logger, tools []*Tool) []*Tool {
 }
 
 // validateParamHeaderAnnotations checks that a tool's x-mcp-header annotations
-// are valid. Annotations may appear on properties at any nesting
-// depth within the inputSchema and must be unique across all of them.
+// are valid. Annotations may appear on properties at any nesting depth within
+// the inputSchema, as long as they are reached from the root through
+// "properties" keys alone, and must be unique across all of them.
 func validateParamHeaderAnnotations(tool *Tool) error {
+	var schema map[string]any
+	if err := remarshal(tool.InputSchema, &schema); err == nil {
+		// The root is not a property, but its properties are reachable.
+		if _, ok := schema["x-mcp-header"]; ok {
+			return errors.New("x-mcp-header cannot be applied to the schema root")
+		}
+		if err := checkParamHeaderPlacement(schema, true); err != nil {
+			return err
+		}
+	}
 	props := unmarshalSchemaProperties(tool.InputSchema)
 	if len(props) == 0 {
 		return nil
@@ -346,6 +356,65 @@ func validateParamHeadersIn(props map[string]headerSchemaProperty, prefix string
 		}
 		if len(prop.Properties) > 0 {
 			if err := validateParamHeadersIn(prop.Properties, path, seen); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// JSON Schema keywords, other than "properties", whose values are subschemas.
+// The 2026-07-28 spec allows x-mcp-header only on a property reached from the
+// schema root through "properties" keys alone, so an annotation found through
+// any of these makes the tool invalid.
+var (
+	// The value is a schema or an array of schemas.
+	subschemaKeywords = []string{
+		"additionalItems", "additionalProperties", "allOf", "anyOf", "contains",
+		"contentSchema", "else", "if", "items", "not", "oneOf", "prefixItems",
+		"propertyNames", "then", "unevaluatedItems", "unevaluatedProperties",
+	}
+	// The value is an object whose values are schemas.
+	subschemaMapKeywords = []string{"$defs", "definitions", "dependencies", "dependentSchemas", "patternProperties"}
+)
+
+// checkParamHeaderPlacement reports an x-mcp-header annotation in schema, or
+// in any of its subschemas, that is not on a property reached from the schema
+// root through "properties" keys alone. reachable reports whether schema is the
+// root or such a property; an annotation on the root itself is checked by the
+// caller.
+func checkParamHeaderPlacement(schema any, reachable bool) error {
+	m, ok := schema.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if header, ok := m["x-mcp-header"]; ok && !reachable {
+		return fmt.Errorf("x-mcp-header %q is not on a property reached from the schema root through \"properties\" alone", fmt.Sprint(header))
+	}
+	props, _ := m["properties"].(map[string]any)
+	for _, prop := range props {
+		if err := checkParamHeaderPlacement(prop, reachable); err != nil {
+			return err
+		}
+	}
+	for _, kw := range subschemaKeywords {
+		switch v := m[kw].(type) {
+		case map[string]any:
+			if err := checkParamHeaderPlacement(v, false); err != nil {
+				return err
+			}
+		case []any:
+			for _, sub := range v {
+				if err := checkParamHeaderPlacement(sub, false); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, kw := range subschemaMapKeywords {
+		subs, _ := m[kw].(map[string]any)
+		for _, sub := range subs {
+			if err := checkParamHeaderPlacement(sub, false); err != nil {
 				return err
 			}
 		}
@@ -469,11 +538,21 @@ func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) 
 		return nil
 	}
 
+	// Read "arguments" as a raw value, the way dispatch does (see
+	// CallToolParamsRaw), so that a repeated "arguments" member counts once,
+	// with its last value. Decoding straight into a map would merge the
+	// repeated members and validate arguments that the tool never receives.
 	var raw struct {
-		Arguments map[string]json.RawMessage `json:"arguments"`
+		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := internaljson.Unmarshal(msg.Params, &raw); err != nil {
 		return nil
+	}
+	var arguments map[string]json.RawMessage
+	if len(raw.Arguments) > 0 {
+		if err := internaljson.Unmarshal(raw.Arguments, &arguments); err != nil {
+			return nil
+		}
 	}
 
 	for _, b := range paramHeaders {
@@ -484,7 +563,7 @@ func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) 
 		if err != nil {
 			return err
 		}
-		argRaw, argExists := lookupArgument(raw.Arguments, b.Path)
+		argRaw, argExists := lookupArgument(arguments, b.Path)
 
 		if !argExists || string(argRaw) == "null" {
 			if headerPresent {
@@ -495,6 +574,10 @@ func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) 
 
 		if !headerPresent {
 			return fmt.Errorf("header mismatch: missing %s header for parameter %q", fullHeader, strings.Join(b.Path, "."))
+		}
+
+		if !isHeaderSafe(headerVal) {
+			return fmt.Errorf("header mismatch: %s header contains invalid characters", fullHeader)
 		}
 
 		decoded, ok := decodeHeaderValue(headerVal)
@@ -597,6 +680,18 @@ func requiresBase64Encoding(s string) bool {
 		return true
 	}
 	return false
+}
+
+// isHeaderSafe reports whether s holds only the characters an Mcp-Param-*
+// value may carry unencoded: visible ASCII, space and horizontal tab
+// (RFC 9110, section 5.5). Anything else must arrive Base64-wrapped.
+func isHeaderSafe(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c != '\t' && (c < 0x20 || c > 0x7e) {
+			return false
+		}
+	}
+	return true
 }
 
 func encodeBase64(s string) string {

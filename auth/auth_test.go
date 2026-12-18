@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,6 +25,10 @@ func TestVerify(t *testing.T) {
 			return &TokenInfo{Expiration: time.Now().Add(time.Hour)}, nil
 		case "invalid":
 			return nil, ErrInvalidToken
+		case "forbidden":
+			return nil, ErrForbidden
+		case "forbidden-wrapped":
+			return nil, fmt.Errorf("token not issued for an allowed client: %w", ErrForbidden)
 		case "oauth":
 			return nil, ErrOAuth
 		case "noexp":
@@ -36,62 +41,104 @@ func TestVerify(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		name     string
-		opts     *RequireBearerTokenOptions
-		header   string
-		wantMsg  string
-		wantCode int
+		name          string
+		opts          *RequireBearerTokenOptions
+		header        string
+		wantMsg       string
+		wantCode      int
+		wantChallenge string
 	}{
 		{
 			"valid", nil, "Bearer valid",
-			"", 0,
+			"", 0, "",
 		},
 		{
 			"bad header", nil, "Barer valid",
-			"no bearer token", 401,
+			"no bearer token", 401, "",
 		},
 		{
 			"invalid", nil, "bearer invalid",
-			"invalid token", 401,
+			"invalid token", 401, "invalid_token",
 		},
 		{
 			"oauth error", nil, "Bearer oauth",
-			"oauth error", 400,
+			"oauth error", 400, "",
+		},
+		{
+			"forbidden", nil, "Bearer forbidden",
+			"forbidden", 403, "",
+		},
+		{
+			"forbidden wrapped", nil, "Bearer forbidden-wrapped",
+			"token not issued for an allowed client: forbidden", 403, "",
+		},
+		{
+			"unknown verifier error", nil, "Bearer unknown",
+			"Internal Server Error", 500, "",
 		},
 		{
 			"no expiration", nil, "Bearer noexp",
-			"token missing expiration", 401,
+			"token missing expiration", 401, "invalid_token",
 		},
 		{
 			"no expiration with AllowMissingExpiration accepts",
 			&RequireBearerTokenOptions{AllowMissingExpiration: true}, "Bearer noexp",
-			"", 0,
+			"", 0, "",
 		},
 		{
 			"expired", nil, "Bearer expired",
-			"token expired", 401,
+			"token expired", 401, "invalid_token",
 		},
 		{
 			"missing scope", &RequireBearerTokenOptions{Scopes: []string{"s1"}}, "Bearer valid",
-			"insufficient scope", 403,
+			"insufficient scope", 403, "insufficient_scope",
 		},
 		{
 			"expired and missing scope", &RequireBearerTokenOptions{Scopes: []string{"s1"}}, "Bearer expired",
-			"token expired", 401,
+			"token expired", 401, "invalid_token",
 		},
 		{
 			"no expiration and missing scope", &RequireBearerTokenOptions{Scopes: []string{"s1"}}, "Bearer noexp",
-			"token missing expiration", 401,
+			"token missing expiration", 401, "invalid_token",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, gotMsg, gotCode := verify(&http.Request{
+			_, gotMsg, gotCode, gotChallenge := verify(&http.Request{
 				Header: http.Header{"Authorization": {tt.header}},
 			}, verifier, tt.opts)
-			if gotMsg != tt.wantMsg || gotCode != tt.wantCode {
-				t.Errorf("got (%q, %d), want (%q, %d)", gotMsg, gotCode, tt.wantMsg, tt.wantCode)
+			if gotMsg != tt.wantMsg || gotCode != tt.wantCode || gotChallenge != tt.wantChallenge {
+				t.Errorf("got (%q, %d, %q), want (%q, %d, %q)",
+					gotMsg, gotCode, gotChallenge, tt.wantMsg, tt.wantCode, tt.wantChallenge)
 			}
 		})
+	}
+}
+
+// TestRequireBearerToken_VerifierErrorNotSent verifies that a verifier error
+// other than ErrInvalidToken, ErrForbidden or ErrOAuth is not sent to the
+// client. The request is not authenticated yet, and such errors can describe
+// internal systems.
+func TestRequireBearerToken_VerifierErrorNotSent(t *testing.T) {
+	const internalDetail = "http://10.0.12.7:8443/introspect"
+	verifier := func(context.Context, string, *http.Request) (*TokenInfo, error) {
+		return nil, errors.New("introspection request to " + internalDetail + " failed: dial tcp: connection refused")
+	}
+	handler := RequireBearerToken(verifier, &RequireBearerTokenOptions{
+		ResourceMetadataURL: "https://example.com/.well-known/oauth-protected-resource",
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("handler called after a failed verification")
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "https://example.com/mcp", nil)
+	req.Header.Set("Authorization", "Bearer some-token")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	if body := rec.Body.String(); strings.Contains(body, internalDetail) {
+		t.Errorf("response body %q contains the verifier error", body)
 	}
 }
 
@@ -204,10 +251,16 @@ func TestProtectedResourceMetadataHandler(t *testing.T) {
 
 func TestRequireBearerToken(t *testing.T) {
 	verifier := func(_ context.Context, token string, _ *http.Request) (*TokenInfo, error) {
-		if token == "valid" {
+		switch token {
+		case "valid":
 			return &TokenInfo{Expiration: time.Now().Add(time.Hour), Scopes: []string{"read"}}, nil
+		case "forbidden":
+			return nil, fmt.Errorf("token not issued for an allowed client: %w", ErrForbidden)
+		case "unknown":
+			return nil, errors.New("verifier is broken")
+		default:
+			return nil, ErrInvalidToken
 		}
-		return nil, ErrInvalidToken
 	}
 
 	tests := []struct {
@@ -218,9 +271,23 @@ func TestRequireBearerToken(t *testing.T) {
 		wantStatus int
 	}{
 		{
-			name:       "no middleware options",
+			name:       "invalid token without middleware options",
 			opts:       nil,
 			authHeader: "Bearer invalid",
+			wantHeader: "Bearer error=\"invalid_token\"",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "no bearer token",
+			opts:       nil,
+			authHeader: "",
+			wantHeader: "",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "malformed authorization header",
+			opts:       nil,
+			authHeader: "Basic invalid",
 			wantHeader: "",
 			wantStatus: http.StatusUnauthorized,
 		},
@@ -230,7 +297,7 @@ func TestRequireBearerToken(t *testing.T) {
 				ResourceMetadataURL: "https://example.com/resource-metadata",
 			},
 			authHeader: "Bearer invalid",
-			wantHeader: "Bearer resource_metadata=\"https://example.com/resource-metadata\"",
+			wantHeader: "Bearer error=\"invalid_token\", resource_metadata=\"https://example.com/resource-metadata\"",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
@@ -239,7 +306,7 @@ func TestRequireBearerToken(t *testing.T) {
 				Scopes: []string{"read", "write"},
 			},
 			authHeader: "Bearer invalid",
-			wantHeader: "Bearer scope=\"read write\"",
+			wantHeader: "Bearer error=\"invalid_token\", scope=\"read write\"",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
@@ -249,7 +316,7 @@ func TestRequireBearerToken(t *testing.T) {
 				Scopes:              []string{"read", "write"},
 			},
 			authHeader: "Bearer invalid",
-			wantHeader: "Bearer resource_metadata=\"https://example.com/resource-metadata\", scope=\"read write\"",
+			wantHeader: "Bearer error=\"invalid_token\", resource_metadata=\"https://example.com/resource-metadata\", scope=\"read write\"",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
@@ -260,6 +327,30 @@ func TestRequireBearerToken(t *testing.T) {
 			authHeader: "Bearer valid", // Has "read", needs "admin" -> 403
 			wantHeader: "Bearer error=\"insufficient_scope\", scope=\"admin\"",
 			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "forbidden from verifier",
+			opts:       nil,
+			authHeader: "Bearer forbidden",
+			wantHeader: "",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "forbidden from verifier with metadata and scopes",
+			opts: &RequireBearerTokenOptions{
+				ResourceMetadataURL: "https://example.com/resource-metadata",
+				Scopes:              []string{"read", "write"},
+			},
+			authHeader: "Bearer forbidden",
+			wantHeader: "Bearer resource_metadata=\"https://example.com/resource-metadata\", scope=\"read write\"",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "unknown verifier error stays a server error",
+			opts:       nil,
+			authHeader: "Bearer unknown",
+			wantHeader: "",
+			wantStatus: http.StatusInternalServerError,
 		},
 		{
 			name: "success",

@@ -102,6 +102,15 @@ the list changed. Servers observe this through
 as with the server-side list-changed notifications, it reports only that
 something changed, so read the list back with `ServerSession.ListRoots`.
 
+> **Note**: `notifications/roots/list_changed` and the standalone
+> `roots/list` request are removed from the protocol as of `2026-07-28` by
+> [SEP-2575](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2575).
+> On sessions that negotiate `2026-07-28` or later, `AddRoots` and
+> `RemoveRoots` update the client's roots without notifying the server,
+> `RootsListChangedHandler` is not called, and the client rejects a
+> standalone `roots/list` request with `MethodNotFound` (`-32601`). Servers
+> read the current roots through a multi round-trip `ListRoots` request.
+
 ```go
 func Example_rootsListChanged() {
 	ctx := context.Background()
@@ -178,7 +187,9 @@ This function is invoked whenever the server requests sampling.
 For protocol versions `2026-07-28` and later, sampling requests are
 delivered via the
 [Multi Round-Trip Requests](#multi-round-trip-requests)
-pattern.
+pattern. On those sessions the client rejects a standalone
+`sampling/createMessage` request with `MethodNotFound` (`-32601`) without
+calling `CreateMessageHandler`.
 
 ```go
 func Example_sampling() {
@@ -248,7 +259,9 @@ you must declare that capability explicitly (see [Capabilities](#capabilities))
 For protocol versions `2026-07-28` and later, elicitation requests are
 delivered via the
 [Multi Round-Trip Requests](#multi-round-trip-requests)
-pattern.
+pattern. On those sessions the client rejects a standalone
+`elicitation/create` request with `MethodNotFound` (`-32601`) without
+calling `ElicitationHandler`.
 
 ```go
 func Example_elicitation() {
@@ -545,5 +558,93 @@ client := mcp.NewClient(impl, &mcp.ClientOptions{
 adds an `extensions` map to `ClientCapabilities` and `ServerCapabilities` so
 that optional capabilities outside the core protocol can be declared on the
 wire. Keys are namespaced as `"{vendor-prefix}/{extension-name}"`; values
-are per-extension settings objects.
+are per-extension settings objects. Extensions require explicit opt-in.
 
+#### Skills extension
+
+The [`skills`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/extensions/skills)
+package provides typed calls for the
+[Skills extension](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx).
+Register the methods with `skills.AddMethods` before connecting, then pass the session to each call. This example connects to the server from the
+[server example](server.md#skills-extension) over an in-memory transport:
+
+```go
+ctx := context.Background()
+client := mcp.NewClient(&mcp.Implementation{Name: "skills-client", Version: "v1.0.0"}, nil)
+
+if err := skills.AddMethods(client); err != nil {
+	log.Fatal(err)
+}
+serverTransport, clientTransport := mcp.NewInMemoryTransports()
+serverSession, err := server.Connect(ctx, serverTransport, nil)
+if err != nil {
+	log.Fatal(err)
+}
+defer serverSession.Close()
+session, err := client.Connect(ctx, clientTransport, nil)
+if err != nil {
+	log.Fatal(err)
+}
+defer session.Close()
+
+for skill, err := range skills.List(ctx, session, nil, nil) {
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(skill.URI, skill.Frontmatter.Description())
+}
+```
+
+`ListPage`, `Get`, and `List` validate structure without imposing count or size caps.
+They support the required baseline of 512 files and 16 MiB per skill, as well as
+larger manifests. Application download budgets for dynamic content remain the
+host's responsibility.
+
+List calls reject invalid entries by default. To retain valid entries from a
+malformed page, pass `&skills.ListOptions{SkipInvalidSkills: true}` to `ListPage` or
+`List`. `ListPage` reports skipped entries in `InvalidSkills`; `OnInvalidSkill` can
+report them during iteration. Missing/null lists, invalid cache hints, and
+invalid result types still fail. All entries with a duplicate URI are skipped,
+so no duplicate silently replaces another. Page cursors are preserved.
+
+`ReadDirectory` and `DirectoryEntries` expose optional
+directory browsing when the server advertises `directoryRead: true`. Calls fail
+if the required server capabilities are absent. Iterators follow cursors without
+modifying request parameters and stop after the first error.
+
+Listing does not fetch content. Read files on demand with `session.ReadResource`
+and check them with `skills.VerifyResource` or `skills.VerifySkillMD` before use.
+A listed entry is complete; `Get` also retrieves a skill directly by URI even
+when it was not listed. For example, when the user chooses to load a known skill:
+
+```go
+result, err := skills.Get(ctx, session, &skills.GetSkillParams{URI: "skill://greeting/SKILL.md"})
+if err != nil {
+	log.Fatal(err)
+}
+resource, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: result.Skill.URI})
+if err != nil {
+	log.Fatal(err)
+}
+if len(resource.Contents) != 1 || resource.Contents[0] == nil || resource.Contents[0].URI != result.Skill.URI || resource.Contents[0].Blob != nil {
+	log.Fatal("expected one text resource for SKILL.md")
+}
+if err := skills.VerifySkillMD(result.Skill, []byte(resource.Contents[0].Text)); err != nil {
+	log.Fatal(err)
+}
+fmt.Println("verified", result.Skill.URI)
+```
+
+Keep skill entries scoped to their originating session: equal URIs from different
+servers are different skills. Use a host-assigned server identity when persisting
+entries or approvals. Directory results are live observations; they do not expand
+the files authorized by a held manifest.
+
+`VerifyResource` checks manifest membership, byte length, and SHA-256 digest.
+`VerifySkillMD` also compares every frontmatter field. JSON frontmatter numbers
+are decoded as `json.Number` to preserve integer precision. For dynamic manifests,
+`VerifySkillMD` still checks frontmatter and returns `skills.ErrDynamicResources`
+only when it matches; malformed or mismatched frontmatter returns a different error.
+Applications decide whether to accept content without integrity verification and
+own skill approval and execution policy. A digest match alone does not make remote
+instructions trustworthy.

@@ -70,6 +70,14 @@ type ProtocolVersionSupporter interface {
 }
 
 // A Connection is a logical bidirectional JSON-RPC connection.
+//
+// A wrapper around a Connection should implement
+//
+//	Unwrap() Connection
+//
+// returning the connection it wraps. This lets the SDK notify the underlying
+// connection of session changes and cancellations. Read, Write, and Close
+// are still called on the wrapper.
 type Connection interface {
 	// Read reads the next message to process off the connection.
 	//
@@ -91,6 +99,21 @@ type Connection interface {
 
 	// TODO(#148): remove SessionID from this interface.
 	SessionID() string
+}
+
+// unwrapConn returns the first connection in the wrapper chain that implements T.
+func unwrapConn[T any](conn Connection) (T, bool) {
+	for {
+		switch c := conn.(type) {
+		case T:
+			return c, true
+		case interface{ Unwrap() Connection }:
+			conn = c.Unwrap()
+		default:
+			var zero T
+			return zero, false
+		}
+	}
 }
 
 // A ClientConnection is a [Connection] that is specific to the MCP client.
@@ -203,8 +226,6 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 	if err != nil {
 		return zero, err
 	}
-	// If logging is configured, write message logs.
-	reader, writer := jsonrpc2.Reader(mcpConn), jsonrpc2.Writer(mcpConn)
 	var (
 		h         H
 		preempter = canceller{logger: logger}
@@ -218,12 +239,13 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 	// handler contexts when their own lifecycle IS the cancellation signal
 	// (e.g., a connection bound to a single HTTP request).
 	var propagateCancellation bool
-	if cp, ok := mcpConn.(cancellationPropagator); ok {
+	if cp, ok := unwrapConn[cancellationPropagator](mcpConn); ok {
 		propagateCancellation = cp.propagateCancellation()
 	}
+	dropper, _ := unwrapConn[jsonrpc2.ResponseDropper](mcpConn)
 	_ = jsonrpc2.NewConnection(ctx, jsonrpc2.ConnectionConfig{
-		Reader:    reader,
-		Writer:    writer,
+		Reader:    mcpConn,
+		Writer:    mcpConn,
 		Closer:    mcpConn,
 		Bind:      bind,
 		Preempter: &preempter,
@@ -237,6 +259,7 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 			logger.Warn("failed to write response", "method", req.Method, "id", req.ID.Raw(), "error", err)
 		},
 		PropagateCancellation: propagateCancellation,
+		ResponseDropper:       dropper,
 	})
 	assert(preempter.conn != nil, "unbound preempter")
 	return h, nil
@@ -460,48 +483,11 @@ func (s *loggingConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	return err
 }
 
-// DropResponse implements [jsonrpc2.ResponseDropper] by forwarding to the
-// delegate: the connection asks its writer for the interface, so a wrapper
-// without it would keep the delegate from learning that a call was cancelled.
-func (s *loggingConn) DropResponse(id jsonrpc.ID) {
-	if dropper, ok := s.delegate.(jsonrpc2.ResponseDropper); ok {
-		dropper.DropResponse(id)
-	}
-}
-
 func (s *loggingConn) Close() error {
 	return s.delegate.Close()
 }
 
-// The methods below forward the optional connection interfaces to the
-// delegate. Client and server sessions look these up with a type assertion on
-// the connection, so without them wrapping a transport in a LoggingTransport
-// would silently change its behavior.
-var (
-	_ clientConnection         = (*loggingConn)(nil)
-	_ serverConnection         = (*loggingConn)(nil)
-	_ cancellationPropagator   = (*loggingConn)(nil)
-	_ jsonrpc2.ResponseDropper = (*loggingConn)(nil)
-)
-
-func (s *loggingConn) clientSessionUpdated(state clientSessionState) {
-	if c, ok := s.delegate.(clientConnection); ok {
-		c.clientSessionUpdated(state)
-	}
-}
-
-// serverSessionUpdated forwards to the delegate, whose behavior may depend on
-// the negotiated protocol version (see [ioConn.DropResponse]).
-func (s *loggingConn) serverSessionUpdated(state ServerSessionState) {
-	if c, ok := s.delegate.(serverConnection); ok {
-		c.serverSessionUpdated(state)
-	}
-}
-
-func (s *loggingConn) propagateCancellation() bool {
-	cp, ok := s.delegate.(cancellationPropagator)
-	return ok && cp.propagateCancellation()
-}
+func (s *loggingConn) Unwrap() Connection { return s.delegate }
 
 // A rwc binds an io.ReadCloser and io.WriteCloser together to create an
 // io.ReadWriteCloser.
@@ -607,7 +593,7 @@ func newIOConnLimited(rwc io.ReadWriteCloser, maxLineLength int) *ioConn {
 			limiter *frameLimitReader
 		)
 		if limit > 0 {
-			limiter = &frameLimitReader{r: rwc, limit: limit}
+			limiter = &frameLimitReader{r: rwc, limit: int64(limit)}
 			reader = limiter
 		}
 		dec := json.NewDecoder(reader)
@@ -637,7 +623,7 @@ func newIOConnLimited(rwc io.ReadWriteCloser, maxLineLength int) *ioConn {
 				return
 			}
 			if limiter != nil {
-				limiter.resetFrame()
+				limiter.beginFrame(dec.InputOffset())
 			}
 		}
 	}()
@@ -655,25 +641,32 @@ var errFrameTooLarge = errors.New("inbound JSON-RPC frame exceeded the configure
 
 // frameLimitReader bounds the number of bytes [json.Decoder] may buffer while
 // decoding a single JSON value. Read returns [errFrameTooLarge] once the budget is exhausted.
+//
+// The decoder reads ahead, so when it finishes a value it may already hold
+// bytes of the next one. Those bytes belong to the next frame's budget, which
+// therefore starts at the decoder's input offset rather than at the reader's.
 type frameLimitReader struct {
 	r     io.Reader
-	limit int
-	count int
+	limit int64
+	read  int64 // bytes read from r
+	start int64 // offset in r of the current frame
 }
 
 func (r *frameLimitReader) Read(p []byte) (int, error) {
-	if r.count >= r.limit {
+	remaining := r.limit - (r.read - r.start)
+	if remaining <= 0 {
 		return 0, errFrameTooLarge
 	}
-	if len(p) > r.limit-r.count {
-		p = p[:r.limit-r.count]
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
 	}
 	n, err := r.r.Read(p)
-	r.count += n
+	r.read += int64(n)
 	return n, err
 }
 
-func (r *frameLimitReader) resetFrame() { r.count = 0 }
+// beginFrame starts the budget of a frame that begins at offset in r.
+func (r *frameLimitReader) beginFrame(offset int64) { r.start = offset }
 
 func (c *ioConn) SessionID() string { return "" }
 
