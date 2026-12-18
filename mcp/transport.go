@@ -781,65 +781,75 @@ func (t *ioConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 		return nil, ctx.Err()
 	default:
 	}
-	if len(t.queue) > 0 {
-		next := t.queue[0]
-		t.queue = t.queue[1:]
-		return next, nil
-	}
-
-	var raw json.RawMessage
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-
-	case v := <-t.incoming:
-		if v.err != nil {
-			return nil, v.err
+	for {
+		if len(t.queue) > 0 {
+			next := t.queue[0]
+			t.queue = t.queue[1:]
+			return next, nil
 		}
-		raw = v.msg
 
-	case <-t.closed:
-		return nil, io.EOF
-	}
+		var raw json.RawMessage
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
 
-	msgs, batch, err := readBatch(raw)
-	if err != nil {
-		return nil, err
-	}
-	var protocolVersion string
-	t.sessionMu.Lock()
-	protocolVersion = t.protocolVersion
-	t.sessionMu.Unlock()
-	if batch && protocolVersion >= protocolVersion20250618 {
-		return nil, fmt.Errorf("JSON-RPC batching is not supported in %s and later (request version: %s)", protocolVersion20250618, protocolVersion)
-	}
+		case v := <-t.incoming:
+			if v.err != nil {
+				return nil, v.err
+			}
+			raw = v.msg
 
-	t.queue = msgs[1:]
+		case <-t.closed:
+			return nil, io.EOF
+		}
 
-	if batch {
-		var respBatch *msgBatch // track incoming requests in the batch
-		for _, msg := range msgs {
-			if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() {
-				if respBatch == nil {
-					respBatch = &msgBatch{
-						unresolved: make(map[jsonrpc2.ID]int),
+		msgs, batch, err := readBatch(raw)
+		if err != nil {
+			// A rejected message ID is not a framing error: answer the peer and
+			// keep reading, so that one bad message does not end the session.
+			if !batch && rejectedRequestID(err) {
+				if werr := t.Write(ctx, &jsonrpc.Response{Error: rejectedRequestIDError(err)}); werr != nil {
+					return nil, werr
+				}
+				continue
+			}
+			return nil, err
+		}
+		var protocolVersion string
+		t.sessionMu.Lock()
+		protocolVersion = t.protocolVersion
+		t.sessionMu.Unlock()
+		if batch && protocolVersion >= protocolVersion20250618 {
+			return nil, fmt.Errorf("JSON-RPC batching is not supported in %s and later (request version: %s)", protocolVersion20250618, protocolVersion)
+		}
+
+		t.queue = msgs[1:]
+
+		if batch {
+			var respBatch *msgBatch // track incoming requests in the batch
+			for _, msg := range msgs {
+				if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() {
+					if respBatch == nil {
+						respBatch = &msgBatch{
+							unresolved: make(map[jsonrpc2.ID]int),
+						}
 					}
+					if _, ok := respBatch.unresolved[req.ID]; ok {
+						return nil, fmt.Errorf("duplicate message ID %q", req.ID)
+					}
+					respBatch.unresolved[req.ID] = len(respBatch.responses)
+					respBatch.responses = append(respBatch.responses, nil)
 				}
-				if _, ok := respBatch.unresolved[req.ID]; ok {
-					return nil, fmt.Errorf("duplicate message ID %q", req.ID)
+			}
+			if respBatch != nil {
+				// The batch contains one or more incoming requests to track.
+				if err := t.addBatch(respBatch); err != nil {
+					return nil, err
 				}
-				respBatch.unresolved[req.ID] = len(respBatch.responses)
-				respBatch.responses = append(respBatch.responses, nil)
 			}
 		}
-		if respBatch != nil {
-			// The batch contains one or more incoming requests to track.
-			if err := t.addBatch(respBatch); err != nil {
-				return nil, err
-			}
-		}
+		return msgs[0], err
 	}
-	return msgs[0], err
 }
 
 // readBatch reads batch data, which may be either a single JSON-RPC message,
@@ -863,6 +873,29 @@ func readBatch(data []byte) (msgs []jsonrpc.Message, isBatch bool, _ error) {
 	// Try again with a single message.
 	msg, err := jsonrpc2.DecodeMessage(data)
 	return []jsonrpc.Message{msg}, false, err
+}
+
+// rejectedRequestID reports whether err is the decoder's rejection of a
+// message ID.
+//
+// Such a message is syntactically valid JSON that cannot be dispatched, and
+// whose ID cannot be echoed in a response. It must be answered with a
+// JSON-RPC Invalid Request envelope instead of a transport-level error, so
+// that the peer can correlate the failure and keep the connection open
+// (go-sdk#1391).
+func rejectedRequestID(err error) bool {
+	var idErr *jsonrpc2.InvalidRequestIDError
+	return errors.As(err, &idErr)
+}
+
+// rejectedRequestIDError builds the JSON-RPC error for a message whose ID the
+// decoder rejected. The response ID is omitted: the rejected ID cannot be
+// echoed, and the MCP schema does not permit a null ID.
+func rejectedRequestIDError(err error) *jsonrpc.Error {
+	return &jsonrpc.Error{
+		Code:    jsonrpc.CodeInvalidRequest,
+		Message: err.Error(),
+	}
 }
 
 func (t *ioConn) Write(ctx context.Context, msg jsonrpc.Message) error {

@@ -410,6 +410,63 @@ func TestIOConnRead_EmptyMethod(t *testing.T) {
 	}
 }
 
+// TestIOConnReadRejectedRequestID verifies that a frame whose ID the decoder
+// rejects is answered with a JSON-RPC -32600 error envelope, and that reading
+// continues with later messages instead of failing the connection
+// (go-sdk#1391).
+func TestIOConnReadRejectedRequestID(t *testing.T) {
+	const (
+		invalid = `{"jsonrpc":"2.0","id":true,"method":"ping"}`
+		valid   = `{"jsonrpc":"2.0","id":7,"method":"ping"}`
+		// Repeating the invalid frame ensures recovery is iterative: each
+		// rejected frame is answered and skipped.
+		invalidFrames = 1000
+	)
+	var written bytes.Buffer
+	tr := newIOConn(rwc{
+		rc: io.NopCloser(strings.NewReader(strings.Repeat(invalid+"\n", invalidFrames) + valid)),
+		wc: nopCloserWriter{&written},
+	})
+	t.Cleanup(func() { tr.Close() })
+
+	msg, err := tr.Read(context.Background())
+	if err != nil {
+		t.Fatalf("ioConn.Read() error = %v, want the valid request after the rejected frames", err)
+	}
+	req, ok := msg.(*jsonrpc.Request)
+	if !ok {
+		t.Fatalf("ioConn.Read() = %T, want *jsonrpc.Request", msg)
+	}
+	if req.ID != jsonrpc2.Int64ID(7) || req.Method != "ping" {
+		t.Fatalf("ioConn.Read() = request %v %q, want id 7 and method ping", req.ID.Raw(), req.Method)
+	}
+
+	lines := strings.Split(strings.TrimSuffix(written.String(), "\n"), "\n")
+	if len(lines) != invalidFrames {
+		t.Fatalf("ioConn wrote %d error frames, want %d", len(lines), invalidFrames)
+	}
+	for i, line := range lines {
+		msg, err := jsonrpc2.DecodeMessage([]byte(line))
+		if err != nil {
+			t.Fatalf("frame %d: DecodeMessage(%q) error = %v", i, line, err)
+		}
+		resp, ok := msg.(*jsonrpc.Response)
+		if !ok {
+			t.Fatalf("frame %d: message = %T, want *jsonrpc.Response", i, msg)
+		}
+		if resp.ID.IsValid() {
+			t.Errorf("frame %d: ID = %v, want omitted", i, resp.ID.Raw())
+		}
+		var jerr *jsonrpc.Error
+		if !errors.As(resp.Error, &jerr) {
+			t.Fatalf("frame %d: error = %v, want *jsonrpc.Error", i, resp.Error)
+		}
+		if jerr.Code != jsonrpc.CodeInvalidRequest {
+			t.Errorf("frame %d: error code = %d, want %d", i, jerr.Code, jsonrpc.CodeInvalidRequest)
+		}
+	}
+}
+
 // TestIOConnReadBatchNotifications is a regression test for go-sdk#1256:
 // notifications carried inside a JSON-RPC batch must not be tracked as awaiting
 // a response. Only calls belong in a batch's response array, so a batch's

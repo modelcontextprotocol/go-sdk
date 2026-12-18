@@ -1660,6 +1660,12 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 	// logic.
 	incoming, isBatch, err := readBatch(body)
 	if err != nil {
+		// A message with a rejected ID is a syntactically valid Invalid Request,
+		// so answer with a JSON-RPC error envelope rather than a plain-text body.
+		if !isBatch && rejectedRequestID(err) {
+			writeJSONRPCError(w, http.StatusBadRequest, jsonrpc.ID{}, rejectedRequestIDError(err))
+			return
+		}
 		http.Error(w, fmt.Sprintf("malformed payload: %v", err), http.StatusBadRequest)
 		return
 	}

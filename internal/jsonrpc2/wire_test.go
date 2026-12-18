@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/internal/jsonrpc2"
@@ -252,6 +253,64 @@ func TestDecodeOmittedIDResponse(t *testing.T) {
 				t.Errorf("DecodeMessage(%s) error = %v, want ErrInvalidRequest", tc.raw, err)
 			}
 		})
+	}
+}
+
+// TestInvalidRequestIDClassification checks that IDs the decoder rejects are
+// classified as Invalid Request (-32600) rather than as parse errors, so that
+// transports can answer with an error envelope instead of a plain-text error
+// (go-sdk#1391).
+func TestInvalidRequestIDClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{"bool", `true`},
+		{"object", `{}`},
+		{"array", `[1]`},
+		{"unrepresentable number", `1e400`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded := `{"jsonrpc":"2.0","id":` + tc.id + `,"method":"ping"}`
+			msg, err := jsonrpc2.DecodeMessage([]byte(encoded))
+			if err == nil {
+				t.Fatalf("DecodeMessage(%s) = %T, want error", encoded, msg)
+			}
+			if !errors.Is(err, jsonrpc2.ErrInvalidRequest) {
+				t.Errorf("DecodeMessage(%s) error = %v, want ErrInvalidRequest", encoded, err)
+			}
+			if errors.Is(err, jsonrpc2.ErrParse) {
+				t.Errorf("DecodeMessage(%s) error = %v, want a non-parse error", encoded, err)
+			}
+			var idErr *jsonrpc2.InvalidRequestIDError
+			if !errors.As(err, &idErr) {
+				t.Fatalf("DecodeMessage(%s) error = %v, want *InvalidRequestIDError", encoded, err)
+			}
+			if !strings.Contains(err.Error(), "invalid") {
+				t.Errorf("DecodeMessage(%s) error = %v, want a description of the rejected ID", encoded, err)
+			}
+		})
+	}
+}
+
+// TestMakeIDRejectsInvalidTypes checks the error classification of MakeID
+// directly, since it is part of the public jsonrpc package.
+func TestMakeIDRejectsInvalidTypes(t *testing.T) {
+	for _, v := range []any{true, map[string]any{}, []any{1}} {
+		_, err := jsonrpc2.MakeID(v)
+		if !errors.Is(err, jsonrpc2.ErrInvalidRequest) {
+			t.Errorf("MakeID(%v) error = %v, want ErrInvalidRequest", v, err)
+		}
+		var idErr *jsonrpc2.InvalidRequestIDError
+		if !errors.As(err, &idErr) {
+			t.Errorf("MakeID(%v) error = %v, want *InvalidRequestIDError", v, err)
+		}
+	}
+	// Valid IDs are unaffected by the classification change.
+	for _, v := range []any{nil, "id", json.Number("7"), float64(7)} {
+		if _, err := jsonrpc2.MakeID(v); err != nil {
+			t.Errorf("MakeID(%v) error = %v, want nil", v, err)
+		}
 	}
 }
 

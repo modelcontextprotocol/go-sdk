@@ -19,6 +19,29 @@ type ID struct {
 	value any
 }
 
+// InvalidRequestIDError reports a message whose "id" member was present but
+// could not be decoded as a request identifier.
+//
+// The message is syntactically valid JSON, so it is an Invalid Request
+// (-32600) rather than a Parse Error (-32700). See
+// https://www.jsonrpc.org/specification#response_object.
+type InvalidRequestIDError struct {
+	// Value is the decoded JSON value that was rejected as an ID.
+	Value any
+	// reason describes why Value is not a valid ID.
+	reason string
+}
+
+func (e *InvalidRequestIDError) Error() string {
+	return ErrInvalidRequest.Error() + ": " + e.reason
+}
+
+// Is reports whether target is [ErrInvalidRequest], or another error carrying
+// the same JSON-RPC error code.
+func (e *InvalidRequestIDError) Is(target error) bool {
+	return errors.Is(ErrInvalidRequest, target)
+}
+
 // MakeID coerces the given Go value to an ID. The value should be the JSON
 // decoding of a Request identifier: nil, float64, json.Number, or string.
 // Decoding with json.Number keeps integer IDs above 2^53 exact; a json.Number
@@ -43,11 +66,11 @@ func MakeID(v any) (ID, error) {
 		if f, err := v.Float64(); err == nil {
 			return Int64ID(int64(f)), nil
 		}
-		return ID{}, fmt.Errorf("%w: invalid numeric ID %q", ErrParse, v)
+		return ID{}, &InvalidRequestIDError{Value: v, reason: fmt.Sprintf("invalid numeric ID %q", v)}
 	case string:
 		return StringID(v), nil
 	}
-	return ID{}, fmt.Errorf("%w: invalid ID type %T", ErrParse, v)
+	return ID{}, &InvalidRequestIDError{Value: v, reason: fmt.Sprintf("invalid ID type %T", v)}
 }
 
 // Message is the interface to all jsonrpc2 message types.
