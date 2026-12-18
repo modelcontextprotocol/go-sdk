@@ -605,6 +605,14 @@ func TestToolResultContent_MarshalJSON(t *testing.T) {
 			want: `{"type":"tool_result","toolUseId":"tool_123","content":[{"type":"text","text":"42"}]}`,
 		},
 		{
+			name: "resource link with an empty name",
+			content: &ToolResultContent{
+				ToolUseID: "tool_123",
+				Content:   []Content{&ResourceLink{URI: "file:///reports/q3.pdf"}},
+			},
+			want: `{"type":"tool_result","toolUseId":"tool_123","content":[{"type":"resource_link","uri":"file:///reports/q3.pdf","name":""}]}`,
+		},
+		{
 			name: "tool result with error",
 			content: &ToolResultContent{
 				ToolUseID: "tool_456",

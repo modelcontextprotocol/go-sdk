@@ -405,6 +405,103 @@ func TestServerRequest_PerRequestAccessors_Empty(t *testing.T) {
 	}
 }
 
+// TestServerRequest_ProtocolVersion_FallbackMatrix characterizes every state
+// the non-_meta fallback path of ServerRequest.ProtocolVersion() can be in.
+// A ServerSession can carry InitializeParams.ProtocolVersion (declared by
+// the client), NegotiatedProtocolVersion (what the server accepted), both,
+// or neither. The accessor must report the negotiated version in force, so
+// the three cases where declared and negotiated diverge (or declared is
+// missing) are regression guards for mixed-version handlers that read the
+// accessor from middleware or tool-availability code.
+func TestServerRequest_ProtocolVersion_FallbackMatrix(t *testing.T) {
+	tests := []struct {
+		name          string
+		declared      string // InitializeParams.ProtocolVersion
+		negotiated    string // NegotiatedProtocolVersion
+		paramsPresent bool   // force InitializeParams non-nil with empty version
+		sessionNil    bool
+		want          string
+	}{
+		{
+			// Handshake capped the client down to an older version. The server
+			// honored 2025-11-25 even though the client declared 2026-07-28.
+			// The accessor must report the version in force, not the declared.
+			name:       "declared_higher_negotiated_lower",
+			declared:   protocolVersion20260728,
+			negotiated: protocolVersion20251125,
+			want:       protocolVersion20251125,
+		},
+		{
+			// Caller-supplied State with only negotiated populated (resumption
+			// from stored state, or a custom bootstrap). InitializeParams nil.
+			name:       "initialize_params_nil_negotiated_set",
+			negotiated: protocolVersion20260728,
+			want:       protocolVersion20260728,
+		},
+		{
+			// InitializeParams is non-nil but its ProtocolVersion field is
+			// empty (truncated save, mid-negotiation state), while Negotiated
+			// is set. Older behavior stopped at the non-nil InitializeParams
+			// and returned "" without consulting Negotiated.
+			name:          "initialize_params_present_but_version_empty",
+			paramsPresent: true,
+			negotiated:    protocolVersion20260728,
+			want:          protocolVersion20260728,
+		},
+		{
+			// Session recorded no NegotiatedProtocolVersion but the handshake
+			// did capture InitializeParams (older release path). Declared
+			// value is the only signal available.
+			name:     "declared_set_negotiated_empty",
+			declared: protocolVersion20251125,
+			want:     protocolVersion20251125,
+		},
+		{
+			// Steady state: client declared the current version and the
+			// server accepted it unchanged.
+			name:       "declared_and_negotiated_equal",
+			declared:   protocolVersion20260728,
+			negotiated: protocolVersion20260728,
+			want:       protocolVersion20260728,
+		},
+		{
+			// Neither declared nor negotiated carry a value. The accessor
+			// must not fabricate one.
+			name: "both_empty",
+			want: "",
+		},
+		{
+			// The request has no session at all (a handler built from raw
+			// parts, a test fixture). The accessor must not panic.
+			name:       "session_nil",
+			sessionNil: true,
+			want:       "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var ss *ServerSession
+			if !tc.sessionNil {
+				ss = &ServerSession{}
+				if tc.declared != "" || tc.paramsPresent {
+					ss.state.InitializeParams = &InitializeParams{
+						ProtocolVersion: tc.declared,
+					}
+				}
+				ss.state.NegotiatedProtocolVersion = tc.negotiated
+			}
+			req := &ServerRequest[*CallToolParamsRaw]{
+				Session: ss,
+				Params:  &CallToolParamsRaw{Name: "x"},
+			}
+			if got := req.ProtocolVersion(); got != tc.want {
+				t.Errorf("ProtocolVersion() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestHasParams(t *testing.T) {
 	// {"jsonrpc":"2.0","id":1,"method":"tools/list"} is a complete request:
 	// serverMethodInfos marks these methods missingParamsOK. Build what

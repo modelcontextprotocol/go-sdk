@@ -761,25 +761,33 @@ func TestIOConnDropResponse(t *testing.T) {
 	}
 }
 
-// TestLoggingTransportServerBatchRejection verifies that wrapping a stdio-style
-// transport in a LoggingTransport (as examples/server/{everything,memory,
-// sequentialthinking} do) does not change what the server accepts: once a
-// session has negotiated 2025-06-18 or later, a JSON-RPC batch must be rejected
-// (see TestIOConnRead "batching new protocol") whether or not the connection
-// is wrapped.
-func TestLoggingTransportServerBatchRejection(t *testing.T) {
-	for _, wrap := range []bool{false, true} {
-		name := "plain"
-		if wrap {
-			name = "logging"
-		}
+// wrappedTransport models a wrapper outside this package (issue #1516).
+type wrappedTransport struct{ Transport }
+
+func (t wrappedTransport) Connect(ctx context.Context) (Connection, error) {
+	c, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return wrappedConn{c}, nil
+}
+
+type wrappedConn struct{ Connection }
+
+func (c wrappedConn) Unwrap() Connection { return c.Connection }
+
+func TestIOConnServerBatchRejection(t *testing.T) {
+	for _, name := range []string{"plain", "logging", "wrapped"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			inR, inW := io.Pipe()   // test -> server stdin
 			outR, outW := io.Pipe() // server stdout -> test
 			var tr Transport = &IOTransport{Reader: inR, Writer: outW}
-			if wrap {
+			switch name {
+			case "logging":
 				tr = &LoggingTransport{Transport: tr, Writer: io.Discard}
+			case "wrapped":
+				tr = wrappedTransport{tr}
 			}
 			s := NewServer(testImpl, nil)
 			ss, err := s.Connect(ctx, tr, nil)
@@ -847,7 +855,7 @@ func TestIOConnCancelledCallGetsNoResponse(t *testing.T) {
 	})
 	serverT, clientT := NewInMemoryTransports()
 	var log safeBuffer
-	ss, err := server.Connect(ctx, &LoggingTransport{Transport: serverT, Writer: &log}, nil)
+	ss, err := server.Connect(ctx, &LoggingTransport{Transport: wrappedTransport{serverT}, Writer: &log}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -920,88 +928,48 @@ func TestIOConnCancelledCallGetsNoResponse(t *testing.T) {
 	awaitResponse(3)
 }
 
-// droppingConn is a Connection that records the ids it was told will receive
-// no response. It implements [jsonrpc2.ResponseDropper]; plainConn, below,
-// deliberately does not.
-type droppingConn struct {
-	dropped []jsonrpc.ID
-}
-
-func (c *droppingConn) SessionID() string                             { return "" }
-func (c *droppingConn) Read(context.Context) (jsonrpc.Message, error) { return nil, io.EOF }
-func (c *droppingConn) Write(context.Context, jsonrpc.Message) error  { return nil }
-func (c *droppingConn) Close() error                                  { return nil }
-func (c *droppingConn) DropResponse(id jsonrpc.ID)                    { c.dropped = append(c.dropped, id) }
-
-// plainConn is a Connection that holds no per-call state, so it implements no
-// ResponseDropper.
-type plainConn struct{}
-
-func (plainConn) SessionID() string                             { return "" }
-func (plainConn) Read(context.Context) (jsonrpc.Message, error) { return nil, io.EOF }
-func (plainConn) Write(context.Context, jsonrpc.Message) error  { return nil }
-func (plainConn) Close() error                                  { return nil }
-
-// TestLoggingConnDropResponse checks that wrapping a transport for logging
-// does not lose the "this call gets no response" signal: loggingConn is the
-// one Connection wrapper here, and it used to leave the POST stream open.
-func TestLoggingConnDropResponse(t *testing.T) {
-	t.Run("forwards to a delegate that drops responses", func(t *testing.T) {
-		delegate := &droppingConn{}
-		var conn Connection = &loggingConn{delegate: delegate, w: io.Discard}
-
-		dropper, ok := conn.(jsonrpc2.ResponseDropper)
-		if !ok {
-			t.Fatal("loggingConn does not implement jsonrpc2.ResponseDropper, so a cancelled call's response is never dropped")
+func TestWrappedConnPropagatesCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		tr := &StreamableServerTransport{Stateless: true, shouldPropagateCancellation: true}
+		wrapped := wrappedTransport{&LoggingTransport{Transport: tr, Writer: io.Discard}}
+		ss, err := NewServer(testImpl, nil).Connect(ctx, wrapped, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		dropper.DropResponse(jsonrpc.ID{})
-		if len(delegate.dropped) != 1 {
-			t.Errorf("the delegate was told about %d dropped responses, want 1", len(delegate.dropped))
+		defer ss.Close()
+
+		cancel()
+		synctest.Wait()
+		select {
+		case <-tr.connection.done:
+		default:
+			t.Error("connection stayed open after its context was cancelled")
 		}
 	})
-
-	t.Run("does nothing for a delegate that does not", func(t *testing.T) {
-		conn := &loggingConn{delegate: plainConn{}, w: io.Discard}
-		conn.DropResponse(jsonrpc.ID{})
-	})
 }
 
-// optionalConn is a Connection implementing every optional connection
-// interface, recording the calls it receives.
-type optionalConn struct {
-	Connection
-	clientState *clientSessionState
-	serverState *ServerSessionState
-}
+type droppingConn struct{ wrappedConn }
 
-func (c *optionalConn) clientSessionUpdated(s clientSessionState) { c.clientState = &s }
-func (c *optionalConn) serverSessionUpdated(s ServerSessionState) { c.serverState = &s }
-func (c *optionalConn) propagateCancellation() bool               { return true }
+func (*droppingConn) DropResponse(jsonrpc.ID) {}
 
-// TestLoggingConnForwardsOptionalInterfaces verifies that loggingConn forwards
-// the optional connection interfaces to its delegate, and is a no-op for a
-// delegate that implements none of them.
-func TestLoggingConnForwardsOptionalInterfaces(t *testing.T) {
-	delegate := &optionalConn{}
-	lc := &loggingConn{delegate: delegate, w: io.Discard}
+func TestUnwrapConn(t *testing.T) {
+	inner := &ioConn{}
+	outer := &droppingConn{wrappedConn{inner}}
+	conn := &loggingConn{delegate: outer}
 
-	lc.clientSessionUpdated(clientSessionState{InitializeResult: &InitializeResult{ProtocolVersion: protocolVersion20251125}})
-	if delegate.clientState == nil || delegate.clientState.InitializeResult.ProtocolVersion != protocolVersion20251125 {
-		t.Errorf("clientSessionUpdated was not forwarded: got %+v", delegate.clientState)
+	// Each interface is resolved independently, starting at the outermost layer.
+	if got, ok := unwrapConn[jsonrpc2.ResponseDropper](conn); !ok || got != outer {
+		t.Errorf("response dropper = %T, want outer connection", got)
 	}
-	lc.serverSessionUpdated(ServerSessionState{NegotiatedProtocolVersion: protocolVersion20251125})
-	if delegate.serverState == nil || delegate.serverState.NegotiatedProtocolVersion != protocolVersion20251125 {
-		t.Errorf("serverSessionUpdated was not forwarded: got %+v", delegate.serverState)
-	}
-	if !lc.propagateCancellation() {
-		t.Error("propagateCancellation() = false, want the delegate's true")
+	if got, ok := unwrapConn[serverConnection](conn); !ok || got != inner {
+		t.Errorf("server connection = %T, want inner connection", got)
 	}
 
-	plain := &loggingConn{delegate: struct{ Connection }{}, w: io.Discard}
-	plain.clientSessionUpdated(clientSessionState{})
-	plain.serverSessionUpdated(ServerSessionState{})
-	if plain.propagateCancellation() {
-		t.Error("propagateCancellation() = true for a delegate without the interface, want false")
+	opaque := struct{ Connection }{inner}
+	if got, ok := unwrapConn[jsonrpc2.ResponseDropper](wrappedConn{opaque}); ok || got != nil {
+		t.Errorf("found %T through a wrapper without Unwrap", got)
 	}
 }
 

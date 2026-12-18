@@ -1558,15 +1558,9 @@ func TestStreamableClientConnect_DiscoverSuccess(t *testing.T) {
 // streamableClientConn.setMCPHeaders' selection of the Mcp-Protocol-Version
 // header value.
 //
-// Ordinarily initializedResult is populated by clientSessionUpdated, called
-// through a type assertion to the unexported clientConnection interface
-// (see Client.Connect). That assertion silently fails, leaving
-// initializedResult nil for the life of the session, whenever the
-// Connection returned by a Transport is wrapped by another type exposing
-// only the exported Connection interface (a real pattern for transports
-// that intercept traffic, e.g. to filter notifications): Go does not
-// promote unexported interface methods across an embedded interface
-// boundary. Every SEP-2575 (>= 2026-07-28) request already carries its own
+// A connection wrapper without Unwrap can hide clientSessionUpdated,
+// leaving initializedResult unset for the life of the session.
+// Every SEP-2575 (>= 2026-07-28) request already carries its own
 // `_meta.protocolVersion` field, so setMCPHeaders falls back to reading it
 // from the outgoing message when initializedResult is unset.
 func TestStreamableClientConnSetMCPHeaders_ProtocolVersion(t *testing.T) {
@@ -2379,22 +2373,12 @@ func TestStreamableClientConnect_ColonlessSSELine(t *testing.T) {
 	}
 }
 
-// TestStreamableClientLoggingTransport verifies that wrapping a
-// StreamableClientTransport in a LoggingTransport (documented as a decorator
-// for any Transport) does not change the session's behavior:
-// once initialize completes, the client must still send the negotiated
-// Mcp-Protocol-Version header on every subsequent request (2025-06-18 §
-// Protocol Version Header: "the client MUST include the MCP-Protocol-Version
-// header on all subsequent requests") and still open the standalone SSE GET
-// stream, exactly as it does when the transport is not wrapped.
-func TestStreamableClientLoggingTransport(t *testing.T) {
+// After initialize, a wrapped client must still send the negotiated protocol
+// version on subsequent requests and open the standalone SSE stream.
+func TestStreamableClientWrappedTransport(t *testing.T) {
 	ctx := context.Background()
 
-	for _, wrap := range []bool{false, true} {
-		name := "plain"
-		if wrap {
-			name = "logging"
-		}
+	for _, name := range []string{"plain", "logging", "nested"} {
 		t.Run(name, func(t *testing.T) {
 			fake := &fakeStreamableServer{
 				t: t,
@@ -2428,8 +2412,11 @@ func TestStreamableClientLoggingTransport(t *testing.T) {
 			defer httpServer.Close()
 
 			var transport Transport = &StreamableClientTransport{Endpoint: httpServer.URL}
-			if wrap {
+			if name != "plain" {
 				transport = &LoggingTransport{Transport: transport, Writer: io.Discard}
+			}
+			if name == "nested" {
+				transport = wrappedTransport{transport}
 			}
 			client := NewClient(testImpl, nil)
 			// Pin to 2025-11-25: the canned initialize response has id=1, and
@@ -2441,9 +2428,6 @@ func TestStreamableClientLoggingTransport(t *testing.T) {
 			if err := session.Ping(ctx, nil); err != nil {
 				t.Fatalf("Ping() failed: %v", err)
 			}
-
-			// Give the standalone SSE GET a moment to be issued.
-			time.Sleep(100 * time.Millisecond)
 
 			if err := session.Close(); err != nil {
 				t.Errorf("closing session: %v", err)
