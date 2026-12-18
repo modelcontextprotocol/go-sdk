@@ -90,16 +90,15 @@ func clientMultiRoundTripMiddleware() Middleware {
 				if !ok {
 					return res, nil
 				}
-				reqMap := mrtrResult.inputRequests()
-				// An input-required result may carry only a requestState
-				// (SEP-2322 requires at least one of the two fields), so the
-				// result type, not the map alone, decides whether to retry.
-				if reqMap == nil && !mrtrResult.NeedsInput() {
+				// A complete result may include an empty inputRequests map,
+				// and an input-required result may carry only requestState.
+				if !mrtrResult.NeedsInput() {
 					if r, ok := res.(retriedResult); ok && retries > 1 && !res.isNil() {
 						r.markRetried()
 					}
 					return res, nil
 				}
+				reqMap := mrtrResult.inputRequests()
 				// A result with a requestState asks to continue, so it counts as
 				// a round, not as load shedding.
 				if len(reqMap) == 0 && mrtrResult.requestState() == "" {
