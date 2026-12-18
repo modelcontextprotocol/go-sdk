@@ -165,9 +165,10 @@ func TestCancelFromPeer(t *testing.T) {
 			started := make(chan struct{})
 			dropsAtCancel := make(chan []ID, 1)
 			conn := NewConnection(context.Background(), ConnectionConfig{
-				Reader: in,
-				Writer: w,
-				Closer: in,
+				Reader:          in,
+				Writer:          struct{ Writer }{w},
+				Closer:          in,
+				ResponseDropper: w,
 				Bind: func(*Connection) Handler {
 					return HandlerFunc(func(ctx context.Context, _ *Request) (any, error) {
 						close(started)
