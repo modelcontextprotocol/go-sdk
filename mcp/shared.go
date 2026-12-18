@@ -797,8 +797,8 @@ func HasParams(req Request) bool {
 //
 // For requests following the >= 2026-07-28 protocol, the value is read from
 // the per-request `_meta` field. For older protocol requests, the value falls
-// back to the session-level [InitializeParams] established during the
-// initialize handshake.
+// back to the session's negotiated version, with the declared version from
+// [InitializeParams] as a last resort.
 func (r *ServerRequest[P]) ProtocolVersion() string {
 	if m := getRequestMeta(r); m != nil {
 		if v, ok := m[MetaKeyProtocolVersion].(string); ok {
@@ -806,9 +806,7 @@ func (r *ServerRequest[P]) ProtocolVersion() string {
 		}
 	}
 	if r.Session != nil {
-		if p := r.Session.InitializeParams(); p != nil {
-			return p.ProtocolVersion
-		}
+		return r.Session.protocolVersion()
 	}
 	return ""
 }
