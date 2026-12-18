@@ -1430,7 +1430,7 @@ func testStreamableHandler(t *testing.T, handler http.Handler, requests []stream
 			}
 		} else {
 			transform := cmpopts.AcyclicTransformer("jsonrpcid", func(id jsonrpc.ID) any { return id.Raw() })
-			if diff := cmp.Diff(request.wantMessages, got, transform); diff != "" {
+			if diff := cmp.Diff(request.wantMessages, got, transform, cmpopts.IgnoreUnexported(jsonrpc.Response{})); diff != "" {
 				t.Errorf("request #%d: received unexpected messages (-want +got):\n%s", i, diff)
 			}
 		}
