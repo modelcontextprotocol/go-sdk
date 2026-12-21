@@ -329,6 +329,33 @@ func TestVerify(t *testing.T) {
 	})
 }
 
+func TestVerifySkillMDBlockScalars(t *testing.T) {
+	for _, test := range []struct {
+		name, block, advertised string
+		matches                 bool
+	}{
+		{"folded", ">\n  Demo\n  skill.\n", "Demo skill.\n", true},
+		{"literal", "|\n  Demo\n  skill.\n", "Demo\nskill.\n", true},
+		{"strip", ">-\n  Demo skill.\n", "Demo skill.", true},
+		{"keep", "|+\n  Demo skill.\n\n", "Demo skill.\n\n", true},
+		{"missing newline", ">\n  Demo\n  skill.\n", "Demo skill.", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, delimiter := range []string{"---\n", "---"} {
+				content := []byte("---\nname: demo\ndescription: " + test.block + delimiter)
+				skill := testSkill()
+				skill.Frontmatter["description"] = test.advertised
+				skill.Resources = StaticResources(&Resource{
+					URI: skill.URI, Size: int64(len(content)), Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(content)),
+				})
+				if err := VerifySkillMD(skill, content); (err == nil) != test.matches {
+					t.Errorf("delimiter %q: VerifySkillMD() = %v, want match = %v", delimiter, err, test.matches)
+				}
+			}
+		})
+	}
+}
+
 func TestVerifyFrontmatterScalars(t *testing.T) {
 	for _, test := range []struct {
 		name, advertised, yaml string
