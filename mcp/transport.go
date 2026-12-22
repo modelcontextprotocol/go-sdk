@@ -153,11 +153,36 @@ type StdioTransport struct {
 	// decoding a single inbound JSON-RPC frame. A value of 0 selects [DefaultMaxLineLength],
 	// a negative value disables the cap.
 	MaxLineLength int
+
+	// HTTP2 lets a client switch the connection from JSON-RPC to HTTP/2 on
+	// stdin/stdout, as proposed in transports-wg#66. The switch requires
+	// [Server.Run]. See stdio_http2.go.
+	//
+	// EXPERIMENTAL: this field exists to validate the proposal and will change.
+	HTTP2 bool
+	// HTTP2Only is like HTTP2, but the server supports only HTTP/2 over
+	// STDIO: every legacy JSON-RPC request is rejected with
+	// UnsupportedProtocolVersion listing [HTTP2StdioProtocolVersion].
+	//
+	// EXPERIMENTAL: this field exists to validate the proposal and will change.
+	HTTP2Only bool
+
+	h2 *http2Switch
 }
 
 // Connect implements the [Transport] interface.
 func (t *StdioTransport) Connect(context.Context) (Connection, error) {
+	if t.HTTP2 || t.HTTP2Only {
+		t.h2 = newHTTP2Switch(os.Stdin, os.Stdout, os.Stdin, t.HTTP2Only)
+		return t.h2.connect(t.MaxLineLength), nil
+	}
 	return newIOConnLimited(rwc{os.Stdin, nopCloserWriter{os.Stdout}}, t.MaxLineLength), nil
+}
+
+func (t *StdioTransport) extraAdvertisedVersions() []string { return t.h2.extraAdvertisedVersions() }
+
+func (t *StdioTransport) continueAfterSession(ctx context.Context, s *Server) (bool, error) {
+	return t.h2.continueAfterSession(ctx, s)
 }
 
 // nopCloserWriter is an io.WriteCloser with a trivial Close method.
@@ -176,11 +201,42 @@ type IOTransport struct {
 	// decoding a single inbound JSON-RPC frame. A value of 0 selects [DefaultMaxLineLength],
 	// a negative value disables the cap.
 	MaxLineLength int
+
+	// HTTP2 and HTTP2Only enable HTTP/2 over the streams, as proposed in
+	// transports-wg#66. For a server they mean what they mean for
+	// [StdioTransport]; for a client, what they mean for [CommandTransport].
+	//
+	// EXPERIMENTAL: these fields exist to validate the proposal and will change.
+	HTTP2     bool
+	HTTP2Only bool
+	// HTTP2StartTimeout is as in [CommandTransport]; clients only.
+	HTTP2StartTimeout time.Duration
+
+	h2 *http2Switch
 }
 
 // Connect implements the [Transport] interface.
 func (t *IOTransport) Connect(context.Context) (Connection, error) {
+	if t.HTTP2 || t.HTTP2Only {
+		t.h2 = newHTTP2Switch(t.Reader, t.Writer, rwc{t.Reader, t.Writer}, t.HTTP2Only)
+		return t.h2.connect(t.MaxLineLength), nil
+	}
 	return newIOConnLimited(rwc{t.Reader, t.Writer}, t.MaxLineLength), nil
+}
+
+func (t *IOTransport) extraAdvertisedVersions() []string { return t.h2.extraAdvertisedVersions() }
+
+// connectClient implements [clientConnector]: for a client, HTTP2 and
+// HTTP2Only select the client side of the switch.
+func (t *IOTransport) connectClient(ctx context.Context) (Connection, error) {
+	if !t.HTTP2 && !t.HTTP2Only {
+		return newIOConnLimited(rwc{t.Reader, t.Writer}, t.MaxLineLength), nil
+	}
+	return newUpgradableConn(ctx, t.Reader, t.Writer, rwc{t.Reader, t.Writer}, http2ClientOptions{only: t.HTTP2Only, startTimeout: t.HTTP2StartTimeout, maxLineLength: t.MaxLineLength})
+}
+
+func (t *IOTransport) continueAfterSession(ctx context.Context, s *Server) (bool, error) {
+	return t.h2.continueAfterSession(ctx, s)
 }
 
 // An InMemoryTransport is a [Transport] that communicates over an in-memory
