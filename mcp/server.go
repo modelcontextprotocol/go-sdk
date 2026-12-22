@@ -104,11 +104,10 @@ type ServerOptions struct {
 	PageSize int
 	// If non-nil, called when "notifications/roots/list_changed" is received.
 	//
-	// Deprecated: the roots feature is deprecated as of protocol version
-	// 2026-07-28 (SEP-2577). It remains functional during the deprecation
-	// window (at least twelve months). Migrate to passing paths via tool
-	// parameters, resource URIs, or configuration. See
-	// https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging.
+	// It is not called for sessions negotiated at protocol version 2026-07-28
+	// or later, whose schema removes the notification (SEP-2575); such
+	// sessions read roots on demand through a multi round-trip ListRoots
+	// request.
 	RootsListChangedHandler func(context.Context, *RootsListChangedRequest)
 	// If non-nil, called when "notifications/progress" is received.
 	ProgressNotificationHandler func(context.Context, *ProgressNotificationServerRequest)
@@ -389,12 +388,16 @@ func toolForErr[In, Out any](t *Tool, h ToolHandlerFor[In, Out], cache *SchemaCa
 	tt := *t
 
 	// Special handling for an "any" input: treat as an empty object.
+	inputCache := cache
 	if reflect.TypeFor[In]() == reflect.TypeFor[any]() && t.InputSchema == nil {
 		tt.InputSchema = &jsonschema.Schema{Type: "object"}
+		// This schema is a new pointer on every call, so caching it by
+		// pointer would add a cache entry per AddTool call that is never hit.
+		inputCache = nil
 	}
 
 	var inputResolved *jsonschema.Resolved
-	if _, err := setSchema[In](&tt.InputSchema, &inputResolved, cache); err != nil {
+	if _, err := setSchema[In](&tt.InputSchema, &inputResolved, inputCache); err != nil {
 		return nil, nil, fmt.Errorf("input schema: %w", err)
 	}
 
@@ -729,22 +732,12 @@ func (s *Server) capabilities() *ServerCapabilities {
 	return caps
 }
 
-// disablecompleteparamsvalidation is a compatibility parameter that restores
-// the previous behavior of [Server.complete], where required fields on
-// [CompleteParams] were not validated before dispatching to the completion
-// handler. See the documentation for the mcpgodebug package for instructions
-// how to enable it.
-// The option will be removed in a future version of the SDK.
-var disablecompleteparamsvalidation = mcpgodebug.Value("disablecompleteparamsvalidation")
-
 func (s *Server) complete(ctx context.Context, req *CompleteRequest) (*CompleteResult, error) {
-	if disablecompleteparamsvalidation != "1" {
-		if req.Params.Ref == nil {
-			return nil, fmt.Errorf("%w: missing required 'ref' field", jsonrpc2.ErrInvalidParams)
-		}
-		if req.Params.Argument.Name == "" {
-			return nil, fmt.Errorf("%w: missing required 'argument.name' field", jsonrpc2.ErrInvalidParams)
-		}
+	if req.Params.Ref == nil {
+		return nil, fmt.Errorf("%w: missing required 'ref' field", jsonrpc2.ErrInvalidParams)
+	}
+	if req.Params.Argument.Name == "" {
+		return nil, fmt.Errorf("%w: missing required 'argument.name' field", jsonrpc2.ErrInvalidParams)
 	}
 	if s.opts.CompletionHandler == nil {
 		return nil, jsonrpc2.ErrMethodNotFound
@@ -811,9 +804,12 @@ func (s *Server) notifySessions(n string) {
 	s.pendingNotifications[n] = nil
 	// Legacy (pre-SEP-2575) sessions receive list-changed notifications on the
 	// shared session channel without opt-in; collect them while we hold the lock.
+	// A session with no recorded version is skipped: it is a legacy session
+	// before initialize, or a 2026-07-28 request not yet handled, whose only
+	// stream may be a subscriptions/listen that did not ask for n.
 	var legacySessions []*ServerSession
 	for _, sess := range s.sessions {
-		if sess.negotiatedLegacyProtocol() {
+		if v := sess.protocolVersion(); v != "" && v < protocolVersion20260728 {
 			legacySessions = append(legacySessions, sess)
 		}
 	}
@@ -1328,14 +1324,21 @@ func (s *Server) unsubscribe(ctx context.Context, req *UnsubscribeRequest) (*emp
 // listenID removes the session's entry whichever requests made it; a valid one
 // removes only that listen's ID, and the entry with the last of them, since
 // other listens on the session may hold the URI too. The UnsubscribeHandler is
-// called either way.
+// called either way, but an ended listen is removed even if it returns an error.
 func (s *Server) endSubscription(ctx context.Context, req *UnsubscribeRequest, listenID jsonrpc.ID) (*emptyResult, error) {
 	if s.opts.UnsubscribeHandler == nil {
 		return nil, jsonrpc2.ErrMethodNotFound
 	}
 
 	if err := s.opts.UnsubscribeHandler(ctx, req); err != nil {
-		return nil, err
+		// Legacy resources/unsubscribe request client is waiting for the error.
+		// An ended modern subscriptions/listen, has no one to receive it,
+		// so log it and remove listen.
+		if !listenID.IsValid() {
+			return nil, err
+		}
+		s.opts.Logger.Debug("UnsubscribeHandler failed for ended listen",
+			"uri", req.Params.URI, "session_id", req.Session.ID(), "error", err)
 	}
 
 	s.mu.Lock()
@@ -1382,6 +1385,11 @@ func cloneListens(registry map[*ServerSession][]jsonrpc.ID) map[*ServerSession][
 	}
 	return listens
 }
+
+// unsubscribeTeardownTimeout bounds the UnsubscribeHandler call made when a
+// subscriptions/listen ends. The listen's context is already cancelled by
+// then, so the handler gets a fresh one that still carries its values.
+const unsubscribeTeardownTimeout = 5 * time.Second
 
 func (s *Server) subscriptionsListen(ctx context.Context, req *SubscriptionsListenRequest) (*SubscriptionsListenResult, error) {
 	requestID, ok := ctx.Value(idContextKey{}).(jsonrpc.ID)
@@ -1433,13 +1441,17 @@ func (s *Server) subscriptionsListen(ctx context.Context, req *SubscriptionsList
 		if err != nil {
 			return nil, err
 		}
-		defer s.endSubscription(ctx, &UnsubscribeRequest{
-			Session: req.Session,
-			Params: &UnsubscribeParams{
-				URI:  uri,
-				Meta: req.Params.GetMeta(),
-			},
-		}, requestID)
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unsubscribeTeardownTimeout)
+			defer cancel()
+			s.endSubscription(cleanupCtx, &UnsubscribeRequest{
+				Session: req.Session,
+				Params: &UnsubscribeParams{
+					URI:  uri,
+					Meta: req.Params.GetMeta(),
+				},
+			}, requestID)
+		}()
 	}
 
 	ackParams := &SubscriptionsAcknowledgedParams{
@@ -1543,8 +1555,11 @@ func (s *Server) disconnect(cc *ServerSession) {
 		return cc2 == cc
 	})
 
-	for _, subscribedSessions := range s.resourceSubscriptions {
+	for uri, subscribedSessions := range s.resourceSubscriptions {
 		delete(subscribedSessions, cc)
+		if len(subscribedSessions) == 0 {
+			delete(s.resourceSubscriptions, uri)
+		}
 	}
 	delete(s.toolChangeSubscriptions, cc)
 	delete(s.promptChangeSubscriptions, cc)
@@ -1712,12 +1727,40 @@ func (ss *ServerSession) NotifyResourceListChanged(ctx context.Context, params *
 	})
 }
 
+// NotifyResourceUpdated sends a "notifications/resources/updated"
+// notification to the client of this session, about the resource identified
+// by params.URI. Unlike [Server.ResourceUpdated], other sessions subscribed
+// to the URI are not notified.
+//
+// The notification is sent once on each of the session's open
+// subscriptions/listen streams that name the URI, and not at all if there
+// are none. Only clients on protocol version 2026-07-28 or later open such
+// streams, so nothing is sent to earlier sessions.
+func (ss *ServerSession) NotifyResourceUpdated(ctx context.Context, params *ResourceUpdatedNotificationParams) error {
+	if params == nil {
+		return fmt.Errorf("%w: params cannot be nil", jsonrpc2.ErrInvalidParams)
+	}
+	if params.URI == "" {
+		return fmt.Errorf("%w: URI cannot be empty", jsonrpc2.ErrInvalidParams)
+	}
+	if ss.negotiatedLegacyProtocol() {
+		return nil
+	}
+	server := ss.server
+
+	server.mu.Lock()
+	ids := slices.Clone(server.resourceSubscriptions[params.URI][ss])
+	server.mu.Unlock()
+
+	makeParams := func() Params {
+		p := *params
+		return &p
+	}
+	return ss.notifyListens(ctx, notificationResourceUpdated, ids, makeParams)
+}
+
 // notifyListChanged implements the Notify*ListChanged methods for the given
 // list-changed notification method.
-//
-// makeParams is called once per notification sent and must return a new value
-// each time, because each notification carries the ID of the listen it is sent
-// on in its _meta (see [injectMetaSubscriptionID]).
 func (ss *ServerSession) notifyListChanged(ctx context.Context, method string, makeParams func() Params) error {
 	server := ss.server
 
@@ -1732,6 +1775,14 @@ func (ss *ServerSession) notifyListChanged(ctx context.Context, method string, m
 		ids = slices.Clone(server.resourceChangeSubscriptions[ss])
 	}
 	server.mu.Unlock()
+
+	return ss.notifyListens(ctx, method, ids, makeParams)
+}
+
+// notifyListens sends method once on each of the given subscriptions/listen
+// requests of this session, stamping each listen's ID into _meta.
+// makeParams must return a new value on each call.
+func (ss *ServerSession) notifyListens(ctx context.Context, method string, ids []jsonrpc.ID, makeParams func() Params) error {
 	var errs []error
 	for _, id := range ids {
 		params := makeParams()
@@ -1789,6 +1840,7 @@ type ServerSession struct {
 	// via jsonrpc2.Connection.Cancel to avoid deadlocking on the jsonrpc2
 	// drain. See modelcontextprotocol/go-sdk#1160.
 	listenIDs []jsonrpc.ID
+	closing   bool
 }
 
 func (ss *ServerSession) updateState(mut func(*ServerSessionState)) {
@@ -1796,7 +1848,7 @@ func (ss *ServerSession) updateState(mut func(*ServerSessionState)) {
 	mut(&ss.state)
 	copy := ss.state
 	ss.mu.Unlock()
-	if c, ok := ss.mcpConn.(serverConnection); ok {
+	if c, ok := unwrapConn[serverConnection](ss.mcpConn); ok {
 		c.serverSessionUpdated(copy)
 	}
 }
@@ -1852,7 +1904,17 @@ func (ss *ServerSession) assertServerInitiatedRequestAllowed(method string) erro
 }
 
 // Ping pings the client.
+//
+// On sessions negotiated at protocol version 2026-07-28 or later, Ping
+// returns a [jsonrpc.Error] with code [jsonrpc.CodeMethodNotFound] without a
+// round trip: the 2026-07-28 protocol schema removes the ping method.
 func (ss *ServerSession) Ping(ctx context.Context, params *PingParams) error {
+	if ss.protocolVersion() >= protocolVersion20260728 {
+		return &jsonrpc.Error{
+			Code:    jsonrpc.CodeMethodNotFound,
+			Message: fmt.Sprintf("%q is not supported in the new protocol", methodPing),
+		}
+	}
 	_, err := handleSend[*emptyResult](ctx, methodPing, newServerRequest(ss, orZero[Params](params)))
 	return err
 }
@@ -2177,28 +2239,19 @@ var nopreinitinvalidrequest = mcpgodebug.Value("nopreinitinvalidrequest")
 func (ss *ServerSession) handle(ctx context.Context, req *jsonrpc.Request) (any, error) {
 	ss.mu.Lock()
 	initialized := ss.state.InitializeParams != nil
+	supportedVersions := ss.supportedVersions
 	ss.mu.Unlock()
+	if supportedVersions == nil || req.Method == methodDiscover {
+		supportedVersions = ss.server.protocolVersions
+	}
 
 	// Per-request protocol detection (SEP-2575): if the request carries
 	// `io.modelcontextprotocol/protocolVersion` in its `_meta` field, it
 	// follows the new sessionless protocol. The initialization gate is
 	// skipped for such requests.
-	validatedMeta, perRequestErr := validateRequestMeta(req)
+	validatedMeta, perRequestErr := validateRequestMeta(req, supportedVersions)
 	if perRequestErr != nil {
 		return nil, perRequestErr
-	}
-
-	if validatedMeta.usesNewProtocol &&
-		!slices.Contains(ss.server.protocolVersions, validatedMeta.initializeParams.ProtocolVersion) {
-		data, _ := json.Marshal(UnsupportedProtocolVersionData{
-			Supported: ss.server.protocolVersions,
-			Requested: validatedMeta.initializeParams.ProtocolVersion,
-		})
-		return nil, &jsonrpc.Error{
-			Code:    CodeUnsupportedProtocolVersion,
-			Message: "unsupported protocol version",
-			Data:    data,
-		}
 	}
 
 	// A server that supports only 2026-07-28 and later serves no legacy call,
@@ -2218,13 +2271,22 @@ func (ss *ServerSession) handle(ctx context.Context, req *jsonrpc.Request) (any,
 	}
 
 	switch req.Method {
-	case methodInitialize, methodPing, notificationInitialized, notificationRootsListChanged, methodSetLevel, methodSubscribe, methodUnsubscribe:
+	case methodInitialize, methodPing, methodSetLevel, methodSubscribe, methodUnsubscribe:
 		if validatedMeta.usesNewProtocol {
 			ss.server.opts.Logger.Error("method removed in the new protocol", "method", req.Method)
 			return nil, &jsonrpc.Error{
 				Code:    jsonrpc.CodeMethodNotFound,
 				Message: fmt.Sprintf("%q is not supported in the new protocol", req.Method),
 			}
+		}
+	case notificationInitialized, notificationRootsListChanged:
+		version := ss.protocolVersion()
+		if extra, ok := req.Extra.(*RequestExtra); version == "" && ok && extra != nil {
+			version = extra.Header.Get(protocolVersionHeader)
+		}
+		if version >= protocolVersion20260728 {
+			ss.server.opts.Logger.Error("notification removed in the new protocol", "method", req.Method)
+			return nil, nil
 		}
 	case methodDiscover:
 		// In case of methodDiscover call the state.initializeParams is populated
@@ -2283,6 +2345,10 @@ func (ss *ServerSession) handle(ctx context.Context, req *jsonrpc.Request) (any,
 	// avoid deadlocking on the jsonrpc2 drain.
 	if req.Method == methodSubscriptionsListen {
 		ss.mu.Lock()
+		if ss.closing {
+			ss.mu.Unlock()
+			return nil, jsonrpc2.ErrConnClosing
+		}
 		ss.listenIDs = append(ss.listenIDs, req.ID)
 		ss.mu.Unlock()
 		// The listen completes when the handler returns (peer cancellation,
@@ -2437,6 +2503,7 @@ func (ss *ServerSession) Close() error {
 	// on ctx.Done and would deadlock conn.Close (which waits for in-flight
 	// requests to drain).
 	ss.mu.Lock()
+	ss.closing = true
 	ids := ss.listenIDs
 	ss.listenIDs = nil
 	ss.mu.Unlock()
@@ -2577,13 +2644,19 @@ func AddReceivingCustomMethod[P paramsPtr[T], R Result, T any](
 	method string,
 	handler func(ctx context.Context, ss *ServerSession, params P) (R, error),
 ) error {
+	return AddReceivingCustomRequestHandler(s, method, func(ctx context.Context, req *ServerRequest[P]) (R, error) {
+		return handler(ctx, req.Session, req.Params)
+	})
+}
+
+// AddReceivingCustomRequestHandler registers a custom method with access to
+// the full request, including transport-specific request information.
+func AddReceivingCustomRequestHandler[P paramsPtr[T], R Result, T any](s *Server, method string, handler func(context.Context, *ServerRequest[P]) (R, error)) error {
 	if _, ok := serverMethodInfos[method]; ok {
 		return fmt.Errorf("mcp: AddReceivingCustomMethod: %q shadows a standard MCP method", method)
 	}
 
-	typed := typedServerMethodHandler[P, R](func(ctx context.Context, req *ServerRequest[P]) (R, error) {
-		return handler(ctx, req.Session, req.Params)
-	})
+	typed := typedServerMethodHandler[P, R](handler)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

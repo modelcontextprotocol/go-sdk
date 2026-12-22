@@ -26,12 +26,47 @@ func TestCheckHTTPSOrLoopback(t *testing.T) {
 		{name: "link local metadata disallowed", addr: "https://169.254.169.254/", wantErr: true},
 		{name: "mapped private address disallowed", addr: "https://[::ffff:10.0.0.1]/prm", wantErr: true},
 		{name: "https public ip allowed", addr: "https://8.8.8.8/prm", wantErr: false},
+		{name: "https uppercase allowed", addr: "HTTPS://example.com/prm", wantErr: false},
+		{name: "http ipv6 loopback allowed", addr: "http://[::1]:8080/prm", wantErr: false},
+		{name: "non-http scheme on localhost disallowed", addr: "ftp://localhost/prm", wantErr: true},
+		{name: "file scheme on localhost disallowed", addr: "file://localhost/prm", wantErr: true},
+		{name: "custom scheme on ipv4 loopback disallowed", addr: "custom://127.0.0.1/prm", wantErr: true},
+		{name: "custom scheme on ipv6 loopback disallowed", addr: "custom://[::1]/prm", wantErr: true},
+		{name: "scheme-relative localhost disallowed", addr: "//localhost/prm", wantErr: true},
+		{name: "opaque https disallowed", addr: "https:opaque", wantErr: true},
+		{name: "https empty host disallowed", addr: "https:///prm", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := checkHTTPSOrLoopback(tt.addr)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("checkHTTPSOrLoopback(%q) error = %v, wantErr %v", tt.addr, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckHTTPOrHTTPS(t *testing.T) {
+	tests := []struct {
+		name    string
+		addr    string
+		wantErr bool
+	}{
+		{name: "empty", addr: "", wantErr: false},
+		{name: "https allowed", addr: "https://example.com/docs", wantErr: false},
+		{name: "http allowed", addr: "http://example.com/docs", wantErr: false},
+		{name: "uppercase scheme allowed", addr: "HTTPS://example.com/docs", wantErr: false},
+		{name: "ftp disallowed", addr: "ftp://example.com/docs", wantErr: true},
+		{name: "file disallowed", addr: "file://localhost/docs", wantErr: true},
+		{name: "custom scheme disallowed", addr: "custom://example.com/docs", wantErr: true},
+		{name: "opaque http disallowed", addr: "http:opaque", wantErr: true},
+		{name: "empty host disallowed", addr: "https:///docs", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkHTTPOrHTTPS(tt.addr)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("checkHTTPOrHTTPS(%q) error = %v, wantErr %v", tt.addr, err, tt.wantErr)
 			}
 		})
 	}

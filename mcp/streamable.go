@@ -157,9 +157,7 @@ type StreamableHTTPOptions struct {
 	// In Stateless mode, GET and DELETE requests return 405 Method Not Allowed.
 	//
 	// This mode aligns with the sessionless direction of the MCP spec; see
-	// [SEP-2567]. The previous behavior, in which stateless servers still
-	// honored Mcp-Session-Id, can be restored temporarily via the
-	// MCPGODEBUG compatibility parameter "allowsessionsinstateless=1".
+	// [SEP-2567].
 	//
 	// [SEP-2567]: https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2567
 	Stateless bool
@@ -233,8 +231,7 @@ type StreamableHTTPOptions struct {
 	// The handler context cancels whenever the HTTP request context does as the
 	// response can no longer be delivered, so cancelling the handler is safe.
 	//
-	// Requests using older protocol versions (including those routed through
-	// the allowsessionsinstateless compatibility path) are unaffected.
+	// Requests using older protocol versions are unaffected.
 	PropagateRequestCancellation bool
 
 	// OnRequestSummary, when non-nil, observes redacted metadata for a single
@@ -332,26 +329,6 @@ func (h *StreamableHTTPHandler) closeAll() {
 	}
 }
 
-// allowsessionsinstateless is a compatibility parameter that restores the old
-// behavior of reading and using Mcp-Session-Id headers in stateless mode. When
-// set to "1", stateless servers will read the session ID from the request
-// header (or generate one via GetSessionID), set it on response headers, and
-// accept DELETE requests. When unset (the default), stateless servers ignore
-// session IDs entirely and reject DELETE with 405.
-// See the documentation for the mcpgodebug package for instructions how to enable it.
-// The option will be removed in the 1.9.0 version of the SDK.
-var allowsessionsinstateless = mcpgodebug.Value("allowsessionsinstateless")
-
-// noprotocolerrorbody is a compatibility parameter that restores the previous
-// behavior of [streamableClientConn.checkResponse]. When unset (the default),
-// the client attempts to decode the response body of a non-2xx response as a
-// JSON-RPC error. If successful, the underlying JSON-RPC error is surfaced to
-// the caller and wrapped with [jsonrpc2.ErrRejected] so that per-call
-// rejections do not tear down the session. When set to "1", the client
-// ignores response bodies on non-2xx responses and any non-transient error
-// permanently fails the connection.
-var noprotocolerrorbody = mcpgodebug.Value("noprotocolerrorbody")
-
 // fatalnewprotocolerrors is a compatibility parameter that restores the
 // previous behavior of permanently failing the connection when an independent
 // new-protocol request fails. The option will be removed in the 1.11.0 version
@@ -369,6 +346,16 @@ var fatalnewprotocolerrors = mcpgodebug.Value("fatalnewprotocolerrors")
 // set to "1", the server instead responds with a plain-text `http.Error` body
 // mentioning the `StreamableHTTPOptions.Stateless` field.
 var plaintextstatefulrejection = mcpgodebug.Value("plaintextstatefulrejection")
+
+// plaintextversionrejection is a compatibility parameter that restores the
+// previous behavior of a stateless [StreamableHTTPHandler] whose server
+// supports 2026-07-28 or later when a request's `MCP-Protocol-Version` header
+// names an unsupported version below 2026-07-28. When unset (the default), the
+// server responds with a JSON-RPC error of code [CodeUnsupportedProtocolVersion]
+// and an [UnsupportedProtocolVersionData] payload. When set to "1", the server
+// instead responds with a plain-text `http.Error` body. The option will be
+// removed in the 1.12.0 version of the SDK.
+var plaintextversionrejection = mcpgodebug.Value("plaintextversionrejection")
 
 // writeJSONRPCError writes a JSON-RPC error response with the given HTTP
 // status code, request ID (may be a zero ID for errors that occur before the
@@ -422,32 +409,42 @@ func (h *StreamableHTTPHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 	}
 }
 
-func (h *StreamableHTTPHandler) validateProtocolVersion(w http.ResponseWriter, protocolVersion string, server *Server) bool {
+// validateProtocolVersion reports whether the request's Mcp-Protocol-Version
+// header is acceptable, writing a 400 response if it is not. A version from
+// 2026-07-28 on is accepted here even if unsupported: [ServerSession.handle]
+// validates it against the request's _meta. id is the ID of the request, if
+// known, for a JSON-RPC error response.
+func validateProtocolVersion(w http.ResponseWriter, protocolVersion string, server *Server, id jsonrpc.ID, stateless bool) bool {
 	supportedVersions := supportedProtocolVersions
 	if server != nil {
 		supportedVersions = server.protocolVersions
 	}
-	if protocolVersion != "" && !slices.Contains(supportedVersions, protocolVersion) && protocolVersion < protocolVersion20260728 {
-		http.Error(w, fmt.Sprintf("Bad Request: Unsupported protocol version (supported versions: %s)", strings.Join(supportedVersions, ",")), http.StatusBadRequest)
+	if protocolVersion == "" || slices.Contains(supportedVersions, protocolVersion) || protocolVersion >= protocolVersion20260728 {
+		return true
+	}
+	// A stateless server that supports 2026-07-28 answers with the JSON-RPC
+	// error that version requires, whichever era the request is from.
+	if stateless && plaintextversionrejection != "1" &&
+		slices.ContainsFunc(supportedVersions, func(v string) bool { return v >= protocolVersion20260728 }) {
+		data, _ := json.Marshal(UnsupportedProtocolVersionData{
+			Supported: supportedVersions,
+			Requested: protocolVersion,
+		})
+		writeJSONRPCError(w, http.StatusBadRequest, id, &jsonrpc.Error{
+			Code:    CodeUnsupportedProtocolVersion,
+			Message: "unsupported protocol version",
+			Data:    data,
+		})
 		return false
 	}
-	return true
+	http.Error(w, fmt.Sprintf("Bad Request: Unsupported protocol version (supported versions: %s)", strings.Join(supportedVersions, ",")), http.StatusBadRequest)
+	return false
 }
 
 // serveStateless handles requests for stateless servers.
 // Stateless servers only support POST. Each request creates a temporary
 // session that is closed when the request completes.
-//
-// When the allowsessionsinstateless compatibility flag is set, DELETE is also
-// accepted (as a no-op) and session IDs are read from the request header.
 func (h *StreamableHTTPHandler) serveStateless(w http.ResponseWriter, req *http.Request) {
-	legacySessions := allowsessionsinstateless == "1"
-
-	if req.Method == http.MethodDelete && legacySessions {
-		h.serveStatelessLegacyDELETE(w, req)
-		return
-	}
-
 	if req.Method != http.MethodPost {
 		// RFC 9110 §15.5.6: 405 responses MUST include Allow header.
 		w.Header().Set("Allow", "POST")
@@ -455,22 +452,11 @@ func (h *StreamableHTTPHandler) serveStateless(w http.ResponseWriter, req *http.
 		return
 	}
 
-	if baseMediaType(req.Header.Get("Content-Type")) != "application/json" {
-		http.Error(w, "Content-Type must be 'application/json'", http.StatusUnsupportedMediaType)
-		return
-	}
-
-	// Accept must contain both 'application/json' and 'text/event-stream'.
-	jsonOK, streamOK := streamableAccepts(req.Header.Values("Accept"))
-	if !jsonOK || !streamOK {
-		http.Error(w, "Accept must contain both 'application/json' and 'text/event-stream'", http.StatusBadRequest)
+	if !validatePOSTHeaders(w, req) {
 		return
 	}
 
 	server := h.getServer(req)
-	if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), server) {
-		return
-	}
 	if server == nil {
 		http.Error(w, "no server available", http.StatusBadRequest)
 		return
@@ -486,16 +472,11 @@ func (h *StreamableHTTPHandler) serveStateless(w http.ResponseWriter, req *http.
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	var sessionID string
-	if legacySessions && !info.usesNewProtocol {
-		sessionID = req.Header.Get(sessionIDHeader)
-		if sessionID == "" {
-			sessionID = server.opts.GetSessionID()
-		}
+	if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), server, info.callID, h.opts.Stateless) {
+		return
 	}
 
-	transport := h.newStreamableServerTransport(sessionID, true)
+	transport := h.newStreamableServerTransport("", true)
 	transport.shouldPropagateCancellation = info.usesNewProtocol && (info.isSubscriptionsListen || h.opts.PropagateRequestCancellation)
 
 	session, err := connectStreamable(req.Context(), server, transport, info.opts)
@@ -509,27 +490,15 @@ func (h *StreamableHTTPHandler) serveStateless(w http.ResponseWriter, req *http.
 	transport.ServeHTTP(w, req)
 }
 
-// serveStatelessLegacyDELETE handles DELETE requests in stateless mode when the
-// allowsessionsinstateless compatibility flag is set. DELETE requires a
-// Mcp-Session-Id header but is otherwise a no-op since stateless servers don't
-// persist sessions.
-func (h *StreamableHTTPHandler) serveStatelessLegacyDELETE(w http.ResponseWriter, req *http.Request) {
-	sessionID := req.Header.Get(sessionIDHeader)
-	if sessionID == "" {
-		http.Error(w, "Bad Request: DELETE requires an Mcp-Session-Id header", http.StatusBadRequest)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
 type ephemeralConnectInfo struct {
 	opts                  *ServerSessionOptions
 	usesNewProtocol       bool
 	isSubscriptionsListen bool
+	callID                jsonrpc.ID // set when the body is a single call
 }
 
 // ephemeralConnectOpts peeks at the request body to determine connection
-// parameters and whether protocol version >= 2026-06-30 (SEP-2575).
+// parameters and whether protocol version >= 2026-07-28 (SEP-2575).
 //
 // For old-protocol requests, default session state is synthesized so that
 // the session's init gate doesn't reject the request.
@@ -542,6 +511,7 @@ func (h *StreamableHTTPHandler) ephemeralConnectOpts(req *http.Request) (*epheme
 	}
 
 	var hasInitialize, hasInitialized, usesNewProtocol, isSubscriptionsListen bool
+	var callID jsonrpc.ID
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
 		// Preserve *http.MaxBytesError so serveStateless can respond with 413.
@@ -553,6 +523,9 @@ func (h *StreamableHTTPHandler) ephemeralConnectOpts(req *http.Request) (*epheme
 	if err == nil {
 		for _, msg := range msgs {
 			if r, ok := msg.(*jsonrpc.Request); ok {
+				if r.IsCall() && len(msgs) == 1 {
+					callID = r.ID
+				}
 				switch r.Method {
 				case methodInitialize:
 					hasInitialize = true
@@ -569,21 +542,20 @@ func (h *StreamableHTTPHandler) ephemeralConnectOpts(req *http.Request) (*epheme
 	}
 
 	state := new(ServerSessionState)
-	// Only synthesize fake InitializeParams/InitializedParams for old-protocol
-	// requests.
-	if !hasInitialize && !usesNewProtocol {
-		state.InitializeParams = &InitializeParams{
-			ProtocolVersion: protocolVersion,
-		}
-		// The header carries the version an earlier handshake settled on, or the
-		// 2025-03-26 the transports spec has a server assume without one; either
-		// way it is the version this request is served under, not only declared.
-		state.NegotiatedProtocolVersion = protocolVersion
-	}
-	if !hasInitialized && !usesNewProtocol {
-		state.InitializedParams = new(InitializedParams)
-	}
+	// Only synthesize fake session state for old-protocol requests.
 	if !usesNewProtocol {
+		if !hasInitialize {
+			state.InitializeParams = &InitializeParams{
+				ProtocolVersion: protocolVersion,
+			}
+			// The header carries the version an earlier handshake settled on, or the
+			// 2025-03-26 the transports spec has a server assume without one; either
+			// way it is the version this request is served under, not only declared.
+			state.NegotiatedProtocolVersion = protocolVersion
+		}
+		if !hasInitialized {
+			state.InitializedParams = new(InitializedParams)
+		}
 		state.LogLevel = "info"
 	}
 	return &ephemeralConnectInfo{
@@ -592,6 +564,7 @@ func (h *StreamableHTTPHandler) ephemeralConnectOpts(req *http.Request) (*epheme
 		},
 		usesNewProtocol:       usesNewProtocol,
 		isSubscriptionsListen: isSubscriptionsListen,
+		callID:                callID,
 	}, nil
 }
 
@@ -675,7 +648,7 @@ func (h *StreamableHTTPHandler) serveStatefulGET(w http.ResponseWriter, req *htt
 	if !ok {
 		return
 	}
-	if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server) {
+	if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}, h.opts.Stateless) {
 		return
 	}
 
@@ -695,7 +668,7 @@ func (h *StreamableHTTPHandler) serveStatefulDELETE(w http.ResponseWriter, req *
 	if !ok {
 		return
 	}
-	if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server) {
+	if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}, h.opts.Stateless) {
 		return
 	}
 
@@ -708,14 +681,7 @@ func (h *StreamableHTTPHandler) serveStatefulDELETE(w http.ResponseWriter, req *
 // ID, a new session is created (this is the normal path for the first
 // initialize request).
 func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *http.Request) {
-	if baseMediaType(req.Header.Get("Content-Type")) != "application/json" {
-		http.Error(w, "Content-Type must be 'application/json'", http.StatusUnsupportedMediaType)
-		return
-	}
-
-	jsonOK, streamOK := streamableAccepts(req.Header.Values("Accept"))
-	if !jsonOK || !streamOK {
-		http.Error(w, "Accept must contain both 'application/json' and 'text/event-stream'", http.StatusBadRequest)
+	if !validatePOSTHeaders(w, req) {
 		return
 	}
 
@@ -727,7 +693,7 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 		if !ok {
 			return
 		}
-		if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server) {
+		if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}, h.opts.Stateless) {
 			return
 		}
 		sessInfo.startPOST()
@@ -738,7 +704,7 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 
 	// No session ID: create a new session.
 	server := h.getServer(req)
-	if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), server) {
+	if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), server, jsonrpc.ID{}, h.opts.Stateless) {
 		return
 	}
 	if server == nil {
@@ -826,6 +792,19 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 	sessInfo.startPOST()
 	defer sessInfo.endPOST()
 	sessInfo.transport.ServeHTTP(w, req)
+}
+
+func validatePOSTHeaders(w http.ResponseWriter, req *http.Request) bool {
+	if baseMediaType(req.Header.Get("Content-Type")) != "application/json" {
+		http.Error(w, "Content-Type must be 'application/json'", http.StatusUnsupportedMediaType)
+		return false
+	}
+	jsonOK, streamOK := streamableAccepts(req.Header.Values("Accept"))
+	if !jsonOK || !streamOK {
+		http.Error(w, "Accept must contain both 'application/json' and 'text/event-stream'", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 func streamableAccepts(values []string) (jsonOK, streamOK bool) {
@@ -1027,7 +1006,13 @@ type streamableServerConn struct {
 	//
 	// Lifecycle: requestStreams persist until their response is received.
 	requestStreams map[jsonrpc.ID]string
+
+	// protocolVersion is the version negotiated for this session, updated via
+	// serverSessionUpdated.
+	protocolVersion string
 }
+
+var _ serverConnection = (*streamableServerConn)(nil)
 
 func (c *streamableServerConn) SessionID() string {
 	return c.sessionID
@@ -1040,6 +1025,35 @@ func (c *streamableServerConn) SessionID() string {
 // the client TCP-disconnects.
 func (c *streamableServerConn) propagateCancellation() bool {
 	return c.shouldPropagateCancellation
+}
+
+// serverSessionUpdated implements [serverConnection].
+func (c *streamableServerConn) serverSessionUpdated(state ServerSessionState) {
+	c.mu.Lock()
+	c.protocolVersion = state.NegotiatedProtocolVersion
+	c.mu.Unlock()
+}
+
+func (c *streamableServerConn) negotiatedProtocolVersion() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.protocolVersion
+}
+
+// resolveProtocolVersion returns the protocol version for an incoming HTTP
+// request per [§2.7] of the 2025-06-18 spec: the MCP-Protocol-Version header
+// if present, otherwise the version negotiated for this session, otherwise the
+// backwards-compatibility fallback 2025-03-26.
+//
+// [§2.7]: https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#protocol-version-header
+func (c *streamableServerConn) resolveProtocolVersion(ctx context.Context) string {
+	if v := protocolVersionFromContext(ctx); v != "" {
+		return v
+	}
+	if v := c.negotiatedProtocolVersion(); v != "" {
+		return v
+	}
+	return protocolVersion20250326
 }
 
 // A stream is a single logical stream of SSE events within a server session.
@@ -1436,8 +1450,6 @@ func (t *StreamableServerTransport) ServeHTTP(w http.ResponseWriter, req *http.R
 
 // serveGET streams messages to a hanging http GET, with stream ID and last
 // message parsed from the Last-Event-ID header.
-//
-// It returns an HTTP status code and error message.
 func (c *streamableServerConn) serveGET(w http.ResponseWriter, req *http.Request) {
 	// streamID "" corresponds to the default GET request.
 	streamID := ""
@@ -1460,10 +1472,7 @@ func (c *streamableServerConn) serveGET(w http.ResponseWriter, req *http.Request
 
 	ctx := req.Context()
 
-	protocolVersion := protocolVersionFromContext(ctx)
-	if protocolVersion == "" {
-		protocolVersion = protocolVersion20250326
-	}
+	protocolVersion := c.resolveProtocolVersion(ctx)
 
 	stream, done := c.acquireStream(ctx, w, streamID, lastIdx, protocolVersion)
 	if stream == nil {
@@ -1626,15 +1635,12 @@ func (c *streamableServerConn) acquireStream(ctx context.Context, w http.Respons
 // servePOST handles an incoming message, and replies with either an outgoing
 // message stream or single response object, depending on whether the
 // jsonResponse option is set.
-//
-// It returns an HTTP status code and error message.
 func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Request) {
 	if len(req.Header.Values(lastEventIDHeader)) > 0 {
 		http.Error(w, "can't send Last-Event-ID for POST request", http.StatusBadRequest)
 		return
 	}
 
-	// Read incoming messages.
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
 		var mbe *http.MaxBytesError
@@ -1650,7 +1656,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 		return
 	}
 	// TODO(#674): once we've documented the support matrix for 2025-03-26 and
-	// earlier, drop support for matching entirely; that will simplify this
+	// earlier, drop support for batching entirely; that will simplify this
 	// logic.
 	incoming, isBatch, err := readBatch(body)
 	if err != nil {
@@ -1661,10 +1667,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 		c.onRequestSummary(req.Context(), summarizeStreamableHTTPRequest(incoming[0]))
 	}
 
-	protocolVersion := protocolVersionFromContext(req.Context())
-	if protocolVersion == "" {
-		protocolVersion = protocolVersion20250326
-	}
+	protocolVersion := c.resolveProtocolVersion(req.Context())
 
 	if isBatch && protocolVersion >= protocolVersion20250618 {
 		http.Error(w, fmt.Sprintf("JSON-RPC batching is not supported in %s and later (request version: %s)", protocolVersion20250618, protocolVersion), http.StatusBadRequest)
@@ -1679,6 +1682,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 	// }
 
 	calls := make(map[jsonrpc.ID]struct{})
+	var callID jsonrpc.ID
 	tokenInfo := auth.TokenInfoFromContext(req.Context())
 	isInitialize := false
 	isSubscriptionsListen := false
@@ -1728,11 +1732,8 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 			// excluded.
 			//
 			// TODO: this validation can be moved within validateMcpHeaders.
-			var metaVersion string
-			if meta := extractRequestMeta(jreq.Params); meta != nil {
-				metaVersion, _ = meta[MetaKeyProtocolVersion].(string)
-			}
-			if (jreq.IsCall() && protocolVersion >= protocolVersion20260728) || metaVersion != "" {
+			metaVersion := protocolVersionFromMessage(jreq)
+			if protocolVersion >= protocolVersion20260728 || metaVersion >= protocolVersion20260728 {
 				// Extract again the protocol version from the context to see what the client
 				// is advertising in the Mcp-Protocol-Version HTTP header.
 				headerVersion := protocolVersionFromContext(req.Context())
@@ -1740,10 +1741,14 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 				// rejection as it should learn about the supported protocols from the
 				// DiscoverResult response.
 				if !c.stateless && jreq.Method != methodDiscover {
+					requestedVersion := headerVersion
+					if requestedVersion < protocolVersion20260728 {
+						requestedVersion = metaVersion
+					}
 					if plaintextstatefulrejection == "1" {
 						http.Error(w, fmt.Sprintf(
 							"Bad Request: protocol version %q is only supported on stateless HTTP servers (set StreamableHTTPOptions.Stateless = true)",
-							protocolVersion),
+							requestedVersion),
 							http.StatusBadRequest)
 						return
 					}
@@ -1759,14 +1764,14 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 					})
 					data, _ := json.Marshal(UnsupportedProtocolVersionData{
 						Supported: legacyVersions,
-						Requested: protocolVersion,
+						Requested: requestedVersion,
 					})
 					c.logger.Warn(fmt.Sprintf(
 						"rejecting request with protocol version %q: this server is stateful; set StreamableHTTPOptions.Stateless = true to accept it",
-						protocolVersion))
+						requestedVersion))
 					writeJSONRPCError(w, http.StatusBadRequest, jreq.ID, &jsonrpc.Error{
 						Code:    CodeUnsupportedProtocolVersion,
-						Message: fmt.Sprintf("protocol version %q is not supported by this server", protocolVersion),
+						Message: fmt.Sprintf("protocol version %q is not supported by this server in stateful configuration", requestedVersion),
 						Data:    data,
 					})
 					return
@@ -1781,15 +1786,16 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 					return
 				}
 				if metaVersion == "" {
-					writeJSONRPCError(w, http.StatusBadRequest, jreq.ID, &jsonrpc.Error{
-						Code: jsonrpc.CodeInvalidParams,
-						Message: fmt.Sprintf(
-							"missing or invalid _meta field %q",
-							MetaKeyProtocolVersion),
-					})
-					return
-				}
-				if headerVersion != metaVersion {
+					if jreq.IsCall() {
+						writeJSONRPCError(w, http.StatusBadRequest, jreq.ID, &jsonrpc.Error{
+							Code: jsonrpc.CodeInvalidParams,
+							Message: fmt.Sprintf(
+								"missing or invalid _meta field %q",
+								MetaKeyProtocolVersion),
+						})
+						return
+					}
+				} else if headerVersion != metaVersion {
 					writeJSONRPCError(w, http.StatusBadRequest, jreq.ID, &jsonrpc.Error{
 						Code: CodeHeaderMismatch,
 						Message: fmt.Sprintf(
@@ -1807,6 +1813,9 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 			}
 			if jreq.IsCall() {
 				calls[jreq.ID] = struct{}{}
+				if !isBatch {
+					callID = jreq.ID
+				}
 				// See the doc for CloseSSEStream: allow the request handler to
 				// explicitly close the ongoing stream.
 				jreq.Extra.(*RequestExtra).CloseSSEStream = func(args CloseSSEStreamArgs) {
@@ -1832,20 +1841,23 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 		}
 	}
 
+	if protocolVersionFromContext(req.Context()) == "" && (isBatch || !isInitialize) {
+		if !validateProtocolVersion(w, protocolVersion, c.server, callID, c.stateless) {
+			return
+		}
+	}
+
 	// Validate MCP standard headers (Mcp-Method, Mcp-Name, Mcp-Param-*)
 	if !isBatch && len(incoming) == 1 {
 		if err := validateMcpHeaders(req.Header, incoming[0], c.toolLookup); err != nil {
-			resp := &jsonrpc.Response{
-				Error: jsonrpc2.NewError(CodeHeaderMismatch, err.Error()),
-			}
+			var id jsonrpc.ID
 			if jreq, ok := incoming[0].(*jsonrpc.Request); ok {
-				resp.ID = jreq.ID
+				id = jreq.ID
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			if data, err := jsonrpc2.EncodeMessage(resp); err == nil {
-				w.Write(data)
-			}
+			writeJSONRPCError(w, http.StatusBadRequest, id, &jsonrpc.Error{
+				Code:    CodeHeaderMismatch,
+				Message: err.Error(),
+			})
 			return
 		}
 	}
@@ -2663,7 +2675,9 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 	if sessionID := resp.Header.Get(sessionIDHeader); sessionID != "" {
 		c.mu.Lock()
 		hadSessionID := c.sessionID
-		if hadSessionID == "" {
+		// A session ID is assigned on the response carrying the InitializeResult.
+		// See https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#session-management.
+		if hadSessionID == "" && requestMethod == methodInitialize {
 			c.sessionID = sessionID
 		}
 		c.mu.Unlock()
@@ -2876,10 +2890,9 @@ func (c *streamableClientConn) checkResponse(ctx context.Context, requestSummary
 	if isTransientHTTPStatus(resp.StatusCode) {
 		return fmt.Errorf("%w: %s: %v", jsonrpc2.ErrRejected, requestSummary, http.StatusText(resp.StatusCode))
 	}
-	// By default, always try to decode the body and surface the underlying
-	// JSON-RPC error, wrapping it with ErrRejected to prevent the connection from closing.
-	// Setting MCPGODEBUG=noprotocolerrorbody=1 restores the previous behavior.
-	if noprotocolerrorbody != "1" && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+	// Always try to decode the body and surface the underlying JSON-RPC error,
+	// wrapping it with ErrRejected to prevent the connection from closing.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
 		msg, _ := jsonrpc.DecodeMessage(body)
 		if response, ok := msg.(*jsonrpc.Response); ok && response.Error != nil {

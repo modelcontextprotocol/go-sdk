@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -760,25 +761,33 @@ func TestIOConnDropResponse(t *testing.T) {
 	}
 }
 
-// TestLoggingTransportServerBatchRejection verifies that wrapping a stdio-style
-// transport in a LoggingTransport (as examples/server/{everything,memory,
-// sequentialthinking} do) does not change what the server accepts: once a
-// session has negotiated 2025-06-18 or later, a JSON-RPC batch must be rejected
-// (see TestIOConnRead "batching new protocol") whether or not the connection
-// is wrapped.
-func TestLoggingTransportServerBatchRejection(t *testing.T) {
-	for _, wrap := range []bool{false, true} {
-		name := "plain"
-		if wrap {
-			name = "logging"
-		}
+// wrappedTransport models a wrapper outside this package (issue #1516).
+type wrappedTransport struct{ Transport }
+
+func (t wrappedTransport) Connect(ctx context.Context) (Connection, error) {
+	c, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return wrappedConn{c}, nil
+}
+
+type wrappedConn struct{ Connection }
+
+func (c wrappedConn) Unwrap() Connection { return c.Connection }
+
+func TestIOConnServerBatchRejection(t *testing.T) {
+	for _, name := range []string{"plain", "logging", "wrapped"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			inR, inW := io.Pipe()   // test -> server stdin
 			outR, outW := io.Pipe() // server stdout -> test
 			var tr Transport = &IOTransport{Reader: inR, Writer: outW}
-			if wrap {
+			switch name {
+			case "logging":
 				tr = &LoggingTransport{Transport: tr, Writer: io.Discard}
+			case "wrapped":
+				tr = wrappedTransport{tr}
 			}
 			s := NewServer(testImpl, nil)
 			ss, err := s.Connect(ctx, tr, nil)
@@ -846,7 +855,7 @@ func TestIOConnCancelledCallGetsNoResponse(t *testing.T) {
 	})
 	serverT, clientT := NewInMemoryTransports()
 	var log safeBuffer
-	ss, err := server.Connect(ctx, &LoggingTransport{Transport: serverT, Writer: &log}, nil)
+	ss, err := server.Connect(ctx, &LoggingTransport{Transport: wrappedTransport{serverT}, Writer: &log}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -919,88 +928,48 @@ func TestIOConnCancelledCallGetsNoResponse(t *testing.T) {
 	awaitResponse(3)
 }
 
-// droppingConn is a Connection that records the ids it was told will receive
-// no response. It implements [jsonrpc2.ResponseDropper]; plainConn, below,
-// deliberately does not.
-type droppingConn struct {
-	dropped []jsonrpc.ID
-}
-
-func (c *droppingConn) SessionID() string                             { return "" }
-func (c *droppingConn) Read(context.Context) (jsonrpc.Message, error) { return nil, io.EOF }
-func (c *droppingConn) Write(context.Context, jsonrpc.Message) error  { return nil }
-func (c *droppingConn) Close() error                                  { return nil }
-func (c *droppingConn) DropResponse(id jsonrpc.ID)                    { c.dropped = append(c.dropped, id) }
-
-// plainConn is a Connection that holds no per-call state, so it implements no
-// ResponseDropper.
-type plainConn struct{}
-
-func (plainConn) SessionID() string                             { return "" }
-func (plainConn) Read(context.Context) (jsonrpc.Message, error) { return nil, io.EOF }
-func (plainConn) Write(context.Context, jsonrpc.Message) error  { return nil }
-func (plainConn) Close() error                                  { return nil }
-
-// TestLoggingConnDropResponse checks that wrapping a transport for logging
-// does not lose the "this call gets no response" signal: loggingConn is the
-// one Connection wrapper here, and it used to leave the POST stream open.
-func TestLoggingConnDropResponse(t *testing.T) {
-	t.Run("forwards to a delegate that drops responses", func(t *testing.T) {
-		delegate := &droppingConn{}
-		var conn Connection = &loggingConn{delegate: delegate, w: io.Discard}
-
-		dropper, ok := conn.(jsonrpc2.ResponseDropper)
-		if !ok {
-			t.Fatal("loggingConn does not implement jsonrpc2.ResponseDropper, so a cancelled call's response is never dropped")
+func TestWrappedConnPropagatesCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		tr := &StreamableServerTransport{Stateless: true, shouldPropagateCancellation: true}
+		wrapped := wrappedTransport{&LoggingTransport{Transport: tr, Writer: io.Discard}}
+		ss, err := NewServer(testImpl, nil).Connect(ctx, wrapped, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		dropper.DropResponse(jsonrpc.ID{})
-		if len(delegate.dropped) != 1 {
-			t.Errorf("the delegate was told about %d dropped responses, want 1", len(delegate.dropped))
+		defer ss.Close()
+
+		cancel()
+		synctest.Wait()
+		select {
+		case <-tr.connection.done:
+		default:
+			t.Error("connection stayed open after its context was cancelled")
 		}
 	})
-
-	t.Run("does nothing for a delegate that does not", func(t *testing.T) {
-		conn := &loggingConn{delegate: plainConn{}, w: io.Discard}
-		conn.DropResponse(jsonrpc.ID{})
-	})
 }
 
-// optionalConn is a Connection implementing every optional connection
-// interface, recording the calls it receives.
-type optionalConn struct {
-	Connection
-	clientState *clientSessionState
-	serverState *ServerSessionState
-}
+type droppingConn struct{ wrappedConn }
 
-func (c *optionalConn) clientSessionUpdated(s clientSessionState) { c.clientState = &s }
-func (c *optionalConn) serverSessionUpdated(s ServerSessionState) { c.serverState = &s }
-func (c *optionalConn) propagateCancellation() bool               { return true }
+func (*droppingConn) DropResponse(jsonrpc.ID) {}
 
-// TestLoggingConnForwardsOptionalInterfaces verifies that loggingConn forwards
-// the optional connection interfaces to its delegate, and is a no-op for a
-// delegate that implements none of them.
-func TestLoggingConnForwardsOptionalInterfaces(t *testing.T) {
-	delegate := &optionalConn{}
-	lc := &loggingConn{delegate: delegate, w: io.Discard}
+func TestUnwrapConn(t *testing.T) {
+	inner := &ioConn{}
+	outer := &droppingConn{wrappedConn{inner}}
+	conn := &loggingConn{delegate: outer}
 
-	lc.clientSessionUpdated(clientSessionState{InitializeResult: &InitializeResult{ProtocolVersion: protocolVersion20251125}})
-	if delegate.clientState == nil || delegate.clientState.InitializeResult.ProtocolVersion != protocolVersion20251125 {
-		t.Errorf("clientSessionUpdated was not forwarded: got %+v", delegate.clientState)
+	// Each interface is resolved independently, starting at the outermost layer.
+	if got, ok := unwrapConn[jsonrpc2.ResponseDropper](conn); !ok || got != outer {
+		t.Errorf("response dropper = %T, want outer connection", got)
 	}
-	lc.serverSessionUpdated(ServerSessionState{NegotiatedProtocolVersion: protocolVersion20251125})
-	if delegate.serverState == nil || delegate.serverState.NegotiatedProtocolVersion != protocolVersion20251125 {
-		t.Errorf("serverSessionUpdated was not forwarded: got %+v", delegate.serverState)
-	}
-	if !lc.propagateCancellation() {
-		t.Error("propagateCancellation() = false, want the delegate's true")
+	if got, ok := unwrapConn[serverConnection](conn); !ok || got != inner {
+		t.Errorf("server connection = %T, want inner connection", got)
 	}
 
-	plain := &loggingConn{delegate: struct{ Connection }{}, w: io.Discard}
-	plain.clientSessionUpdated(clientSessionState{})
-	plain.serverSessionUpdated(ServerSessionState{})
-	if plain.propagateCancellation() {
-		t.Error("propagateCancellation() = true for a delegate without the interface, want false")
+	opaque := struct{ Connection }{inner}
+	if got, ok := unwrapConn[jsonrpc2.ResponseDropper](wrappedConn{opaque}); ok || got != nil {
+		t.Errorf("found %T through a wrapper without Unwrap", got)
 	}
 }
 
@@ -1052,4 +1021,111 @@ func TestIOConnCanceledQueuedWrite(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestIOConnDuplicateInFlightRequestID verifies that reusing an in-flight
+// request ID on an ioConn transport returns a -32600 JSON-RPC error with the
+// ID omitted, and that an SDK reader decodes it without disrupting the
+// original in-flight call or the session.
+func TestIOConnDuplicateInFlightRequestID(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	server := NewServer(testImpl, nil)
+	AddTool(server, &Tool{Name: "slow"}, func(ctx context.Context, _ *CallToolRequest, _ struct{}) (*CallToolResult, any, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+		return &CallToolResult{Content: []Content{&TextContent{Text: "done"}}}, nil, nil
+	})
+
+	serverT, clientT := NewInMemoryTransports()
+	ss, err := server.Connect(ctx, serverT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConn, err := clientT.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	defer clientConn.Close()
+
+	send := func(msg jsonrpc.Message) {
+		t.Helper()
+		if err := clientConn.Write(ctx, msg); err != nil {
+			t.Fatalf("Write(%+v): %v", msg, err)
+		}
+	}
+	readResp := func() *jsonrpc.Response {
+		t.Helper()
+		readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer readCancel()
+		msg, err := clientConn.Read(readCtx)
+		if err != nil {
+			t.Fatalf("Read(): %v", err)
+		}
+		resp, ok := msg.(*jsonrpc.Response)
+		if !ok {
+			t.Fatalf("Read() = %T, want *jsonrpc.Response", msg)
+		}
+		return resp
+	}
+
+	send(req(1, methodInitialize, &InitializeParams{
+		ProtocolVersion: protocolVersion20251125,
+		ClientInfo:      testImpl,
+	}))
+	if resp := readResp(); resp.ID != jsonrpc2.Int64ID(1) || resp.Error != nil {
+		t.Fatalf("unexpected initialize response: %+v", resp)
+	}
+	send(req(0, notificationInitialized, &InitializedParams{}))
+
+	slowCall := req(5, methodCallTool, &CallToolParams{Name: "slow"})
+	send(slowCall)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for slow tool to start")
+	}
+
+	// Send a second call reusing id 5 while the first is still running.
+	send(slowCall)
+
+	dupResp := readResp()
+	if dupResp.ID.IsValid() {
+		t.Errorf("duplicate-ID error response ID = %v, want omitted", dupResp.ID.Raw())
+	}
+	if len(dupResp.Result) > 0 {
+		t.Errorf("duplicate-ID error response has result %s, want none", dupResp.Result)
+	}
+	var jerr *jsonrpc.Error
+	if !errors.As(dupResp.Error, &jerr) || jerr.Code != jsonrpc.CodeInvalidRequest {
+		t.Errorf("duplicate-ID error = %v, want code %d", dupResp.Error, jsonrpc.CodeInvalidRequest)
+	}
+
+	// Let the original call finish and verify the SDK reader still processes its response.
+	close(release)
+	origResp := readResp()
+	if origResp.ID != jsonrpc2.Int64ID(5) || origResp.Error != nil || !strings.Contains(string(origResp.Result), `"done"`) {
+		t.Fatalf("unexpected response for original call: %+v (result=%s)", origResp, origResp.Result)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("slow tool called %d times, want 1", got)
+	}
+
+	// Verify the session is still healthy and id 5 can now be reused sequentially.
+	send(req(5, methodPing, &PingParams{}))
+	if resp := readResp(); resp.ID != jsonrpc2.Int64ID(5) || resp.Error != nil {
+		t.Fatalf("unexpected ping response after reuse: %+v", resp)
+	}
 }

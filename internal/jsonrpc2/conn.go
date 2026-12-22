@@ -14,24 +14,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/internal/json"
-	"github.com/modelcontextprotocol/go-sdk/internal/mcpgodebug"
 )
-
-// nomethodnotfoundcodeinerror is a compatibility parameter that restores the
-// pre-fix behavior of [processResult], where wrapped [ErrNotHandled] or
-// [ErrMethodNotFound] errors returned by request handlers were not
-// recognized as "method not found" signals. The original switch statement
-// compared sentinel errors with ==, which never matched errors returned via
-// fmt.Errorf("%w: ...", ErrNotHandled, ...) — including the ones produced
-// by checkRequest. As a result the wire error response carried code 0
-// instead of code -32601. The fix uses errors.Is to recognize wrapped
-// sentinels and append the method name to the message.
-//
-// To restore the previous behavior, set MCPGODEBUG=nomethodnotfoundcodeinerror=1.
-// This option will be removed in a future SDK version.
-// See the documentation for the mcpgodebug package for instructions on how
-// to use it.
-var nomethodnotfoundcodeinerror = mcpgodebug.Value("nomethodnotfoundcodeinerror")
 
 // Connection manages the jsonrpc2 protocol, connecting responses back to their
 // calls. Connection is bidirectional; it does not have a designated server or
@@ -51,8 +34,9 @@ type Connection struct {
 	state   inFlightState // accessed only in updateInFlight
 	done    chan struct{} // closed (under stateMu) when state.closed is true and all goroutines have completed
 
-	writer  Writer
-	handler Handler
+	writer          Writer
+	responseDropper ResponseDropper
+	handler         Handler
 
 	onInternalError      func(error)
 	onResponseWriteError func(*Request, error)
@@ -200,8 +184,8 @@ type Writer interface {
 	Write(context.Context, Message) error
 }
 
-// ResponseDropper is an optional interface for a [Writer] that can drop the
-// response to a call the peer cancelled (see [Connection.CancelFromPeer]).
+// A ResponseDropper can suppress the response to a call the peer cancelled
+// (see [Connection.CancelFromPeer]).
 type ResponseDropper interface {
 	// DropResponse reports, when the cancellation arrives, that the peer
 	// cancelled the incoming call with the given ID, so its response must not
@@ -215,6 +199,7 @@ type ConnectionConfig struct {
 	Reader          Reader                    // required
 	Writer          Writer                    // required
 	Closer          io.Closer                 // required
+	ResponseDropper ResponseDropper           // optional
 	Preempter       Preempter                 // optional
 	Bind            func(*Connection) Handler // required
 	OnDone          func()                    // optional
@@ -253,6 +238,7 @@ func NewConnection(ctx context.Context, cfg ConnectionConfig) *Connection {
 		state:                inFlightState{closer: cfg.Closer},
 		done:                 make(chan struct{}),
 		writer:               cfg.Writer,
+		responseDropper:      cfg.ResponseDropper,
 		onDone:               cfg.OnDone,
 		onInternalError:      cfg.OnInternalError,
 		onResponseWriteError: cfg.OnResponseWriteError,
@@ -481,27 +467,24 @@ func (c *Connection) CancelCause(id ID, cause error) {
 }
 
 // CancelFromPeer is [Connection.CancelCause] for a cancellation the peer
-// requested, such as an MCP "notifications/cancelled": it also tells a writer
-// that is a [ResponseDropper] to drop the response, which the MCP
-// specification says a cancelled request gets none of.
+// requested, such as an MCP "notifications/cancelled". It also tells the
+// configured [ResponseDropper], if any, to drop the response.
 func (c *Connection) CancelFromPeer(id ID, cause error) {
 	c.cancelIncoming(id, cause, true)
 }
 
 // cancelIncoming cancels the inbound request with the given ID, recording the
-// cause, and tells the writer to drop the response if the peer asked for the
+// cause, and requests that the response be dropped if the peer asked for the
 // cancellation. A request already responded to is no longer in incomingByID,
 // so a late cancellation retracts nothing.
 func (c *Connection) cancelIncoming(id ID, cause error, fromPeer bool) {
 	var req *incomingRequest
 	c.updateInFlight(func(s *inFlightState) {
 		req = s.incomingByID[id]
-		if req != nil && fromPeer {
-			// Telling the writer under stateMu makes this atomic with processResult
+		if req != nil && fromPeer && c.responseDropper != nil {
+			// Dropping under stateMu makes this atomic with processResult
 			// removing the request before it writes the response.
-			if d, ok := c.writer.(ResponseDropper); ok {
-				d.DropResponse(id)
-			}
+			c.responseDropper.DropResponse(id)
 		}
 	})
 	if req != nil {
@@ -558,6 +541,9 @@ func (c *Connection) Close() error {
 // readIncoming collects inbound messages from the reader and delivers them, either responding
 // to outgoing calls or feeding requests to the queue.
 func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter Preempter) {
+	// Incoming requests, notifications included, are derived from reqCtx so
+	// that they can all be cancelled when the reader stops.
+	reqCtx, cancelRequests := context.WithCancelCause(ctx)
 	var err error
 	for {
 		var msg Message
@@ -568,7 +554,7 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 
 		switch msg := msg.(type) {
 		case *Request:
-			c.acceptRequest(ctx, msg, preempter)
+			c.acceptRequest(reqCtx, msg, preempter)
 
 		case *Response:
 			c.updateInFlight(func(s *inFlightState) {
@@ -601,9 +587,7 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 		// response either, so parked handlers have nothing useful left to do.
 		// The cause is the read error, typically io.EOF from the peer
 		// disconnecting.
-		for _, r := range s.incomingByID {
-			r.cancel(err)
-		}
+		cancelRequests(err)
 	})
 }
 
@@ -622,13 +606,14 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 	// If the request is a call, add it to the incoming map so it can be
 	// cancelled (or responded) by ID.
 	var err error
+	var duplicateID bool
 	c.updateInFlight(func(s *inFlightState) {
 		s.incoming++
 
 		if req.IsCall() {
 			if s.incomingByID[req.ID] != nil {
-				err = fmt.Errorf("%w: request ID %v already in use", ErrInvalidRequest, req.ID)
-				req.ID = ID{} // Don't misattribute this error to the existing request.
+				err = fmt.Errorf("%w: request ID %v already in use", ErrInvalidRequest, req.ID.Raw())
+				duplicateID = true
 				return
 			}
 
@@ -644,6 +629,11 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 			err = s.shuttingDown(ErrConnClosing)
 		}
 	})
+	if duplicateID {
+		c.writeResponse(req, &Response{Error: err})
+		c.finishIncoming(req)
+		return
+	}
 	if err != nil {
 		c.processResult("acceptRequest", req, nil, err)
 		return
@@ -713,11 +703,12 @@ func (c *Connection) handleAsync() {
 			return
 		}
 
-		// Only deliver to the Handler if not already canceled. If the request
-		// was canceled with a cause (e.g. a write failure cancels every
+		// Only deliver a call to the Handler if not already canceled. If the
+		// request was canceled with a cause (e.g. a write failure cancels every
 		// in-flight request), report that cause rather than the bare
-		// context.Canceled.
-		if err := req.ctx.Err(); err != nil {
+		// context.Canceled. A notification already read is still delivered,
+		// with its canceled context, since it needs no response.
+		if err := req.ctx.Err(); err != nil && req.IsCall() {
 			if cause := context.Cause(req.ctx); cause != nil {
 				err = cause
 			}
@@ -738,7 +729,7 @@ func (c *Connection) handleAsync() {
 
 // processResult processes the result of a request and, if appropriate, sends a response.
 func (c *Connection) processResult(from any, req *incomingRequest, result any, err error) error {
-	if nomethodnotfoundcodeinerror != "1" && (errors.Is(err, ErrNotHandled) || errors.Is(err, ErrMethodNotFound)) {
+	if errors.Is(err, ErrNotHandled) || errors.Is(err, ErrMethodNotFound) {
 		err = fmt.Errorf("%w: %q", ErrMethodNotFound, req.Method)
 	}
 
@@ -764,10 +755,7 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 		c.updateInFlight(func(s *inFlightState) {
 			delete(s.incomingByID, req.ID)
 		})
-		writeErr := c.write(notDone{req.ctx}, response)
-		if writeErr != nil && c.onResponseWriteError != nil {
-			c.onResponseWriteError(req.Request, writeErr)
-		}
+		writeErr := c.writeResponse(req, response)
 		if err == nil {
 			err = writeErr
 		}
@@ -783,15 +771,27 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 		// (Is this the right label to attach to the log?)
 	}
 
-	// Cancel the request to free any associated resources.
+	c.finishIncoming(req)
+	return nil
+}
+
+func (c *Connection) writeResponse(req *incomingRequest, resp *Response) error {
+	writeErr := c.write(notDone{req.ctx}, resp)
+	if writeErr != nil && c.onResponseWriteError != nil {
+		c.onResponseWriteError(req.Request, writeErr)
+	}
+	return writeErr
+}
+
+// finishIncoming cancels the request to free any associated resources.
+func (c *Connection) finishIncoming(req *incomingRequest) {
 	req.cancel(nil)
 	c.updateInFlight(func(s *inFlightState) {
 		if s.incoming == 0 {
-			panic("jsonrpc2: processResult called when incoming count is already zero")
+			panic("jsonrpc2: finishIncoming called when incoming count is already zero")
 		}
 		s.incoming--
 	})
-	return nil
 }
 
 // write is used by all things that write outgoing messages, including replies.

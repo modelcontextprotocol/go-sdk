@@ -35,18 +35,17 @@ const (
 
 func extractName(method string, params json.RawMessage) (string, bool) {
 	switch method {
-	case "tools/call":
-		var p CallToolParams
-		if err := internaljson.Unmarshal(params, &p); err == nil {
-			return p.Name, true
+	case "tools/call", "prompts/get":
+		var p struct {
+			Name string `json:"name"`
 		}
-	case "prompts/get":
-		var p GetPromptParams
 		if err := internaljson.Unmarshal(params, &p); err == nil {
 			return p.Name, true
 		}
 	case "resources/read":
-		var p ReadResourceParams
+		var p struct {
+			URI string `json:"uri"`
+		}
 		if err := internaljson.Unmarshal(params, &p); err == nil {
 			return p.URI, true
 		}
@@ -539,11 +538,21 @@ func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) 
 		return nil
 	}
 
+	// Read "arguments" as a raw value, the way dispatch does (see
+	// CallToolParamsRaw), so that a repeated "arguments" member counts once,
+	// with its last value. Decoding straight into a map would merge the
+	// repeated members and validate arguments that the tool never receives.
 	var raw struct {
-		Arguments map[string]json.RawMessage `json:"arguments"`
+		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := internaljson.Unmarshal(msg.Params, &raw); err != nil {
 		return nil
+	}
+	var arguments map[string]json.RawMessage
+	if len(raw.Arguments) > 0 {
+		if err := internaljson.Unmarshal(raw.Arguments, &arguments); err != nil {
+			return nil
+		}
 	}
 
 	for _, b := range paramHeaders {
@@ -554,7 +563,7 @@ func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) 
 		if err != nil {
 			return err
 		}
-		argRaw, argExists := lookupArgument(raw.Arguments, b.Path)
+		argRaw, argExists := lookupArgument(arguments, b.Path)
 
 		if !argExists || string(argRaw) == "null" {
 			if headerPresent {
@@ -565,6 +574,10 @@ func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) 
 
 		if !headerPresent {
 			return fmt.Errorf("header mismatch: missing %s header for parameter %q", fullHeader, strings.Join(b.Path, "."))
+		}
+
+		if !isHeaderSafe(headerVal) {
+			return fmt.Errorf("header mismatch: %s header contains invalid characters", fullHeader)
 		}
 
 		decoded, ok := decodeHeaderValue(headerVal)
@@ -667,6 +680,18 @@ func requiresBase64Encoding(s string) bool {
 		return true
 	}
 	return false
+}
+
+// isHeaderSafe reports whether s holds only the characters an Mcp-Param-*
+// value may carry unencoded: visible ASCII, space and horizontal tab
+// (RFC 9110, section 5.5). Anything else must arrive Base64-wrapped.
+func isHeaderSafe(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c != '\t' && (c < 0x20 || c > 0x7e) {
+			return false
+		}
+	}
+	return true
 }
 
 func encodeBase64(s string) string {

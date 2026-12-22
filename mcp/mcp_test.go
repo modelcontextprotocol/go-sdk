@@ -1026,7 +1026,7 @@ func TestKeepAlive(t *testing.T) {
 			KeepAlive: 100 * time.Millisecond,
 		}
 		c := NewClient(testImpl, clientOpts)
-		cs, err := c.Connect(ctx, ct, nil)
+		cs, err := c.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1081,7 +1081,7 @@ func TestKeepAliveMethodNotFound(t *testing.T) {
 			KeepAlive: 50 * time.Millisecond,
 		}
 		c := NewClient(testImpl, clientOpts)
-		cs, err := c.Connect(ctx, ct, nil)
+		cs, err := c.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2672,7 +2672,7 @@ func TestToolErrorMiddleware(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := NewClient(&Implementation{Name: "test-client"}, nil)
-	clientSession, err := client.Connect(ctx, ct, nil)
+	clientSession, err := client.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3154,6 +3154,38 @@ func resourceSubServer(t *testing.T, subCh, unsubCh chan string) *Server {
 	return s
 }
 
+// The subscription callbacks run before the server updates its registry.
+func waitForResourceSubscription(t *testing.T, server *Server, uri string, subscribed bool) {
+	t.Helper()
+	waitUntil(t, 5*time.Second, fmt.Sprintf("%s subscribed=%t", uri, subscribed), func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return (len(server.resourceSubscriptions[uri]) > 0) == subscribed
+	})
+}
+
+// resourceSubClient returns a client wired to push every listen
+// acknowledgment and every resource update it receives into events, tagged
+// with the kind ("ack" or "updated") and the subscription ID from _meta.
+func resourceSubClient(events chan subListenEvent) *Client {
+	c := NewClient(testImpl, &ClientOptions{
+		ResourceUpdatedHandler: func(_ context.Context, req *ResourceUpdatedNotificationRequest) {
+			events <- subListenEvent{"updated", fmt.Sprint(req.Params.Meta[MetaKeySubscriptionID])}
+		},
+	})
+	c.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
+		return func(ctx context.Context, method string, req Request) (Result, error) {
+			if method == notificationSubscriptionsAck {
+				if cr, ok := req.(*ClientRequest[*SubscriptionsAcknowledgedParams]); ok && cr.Params != nil {
+					events <- subListenEvent{"ack", fmt.Sprint(cr.Params.Meta[MetaKeySubscriptionID])}
+				}
+			}
+			return next(ctx, method, req)
+		}
+	})
+	return c
+}
+
 // resourceSubEvent is one delivered notifications/resources/updated.
 type resourceSubEvent struct {
 	uri string
@@ -3219,6 +3251,7 @@ func TestResourceSubscriptions_Streamable(t *testing.T) {
 		t.Fatal("timed out waiting for SubscribeHandler")
 	}
 
+	waitForResourceSubscription(t, server, "file:///r1", true)
 	server.ResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: "file:///r1"})
 	select {
 	case e := <-events:
@@ -3293,6 +3326,7 @@ func TestResourceSubscriptions_InMemory(t *testing.T) {
 	}
 	waitURI(subCh, "file:///r1")
 
+	waitForResourceSubscription(t, server, "file:///r1", true)
 	server.ResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: "file:///r1"})
 	select {
 	case e := <-events:
@@ -3314,14 +3348,171 @@ func TestResourceSubscriptions_InMemory(t *testing.T) {
 	}
 	waitURI(unsubCh, "file:///r1")
 
-	// Updates for an unsubscribed URI MUST NOT be delivered. Give the server
-	// a moment to process the cancellation first.
-	time.Sleep(50 * time.Millisecond)
+	// Updates for an unsubscribed URI MUST NOT be delivered.
+	waitForResourceSubscription(t, server, "file:///r1", false)
 	server.ResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: "file:///r1"})
 	select {
 	case e := <-events:
 		t.Fatalf("unexpected resource update after unsubscribe: %q (id=%s)", e.uri, e.id)
 	case <-time.After(notificationDelay * 10):
+	}
+}
+
+// TestNotifyResourceUpdated verifies that ServerSession.NotifyResourceUpdated
+// notifies only the session it is called on, only for a URI that session is
+// subscribed to, and only on protocol version 2026-07-28 or later.
+func TestNotifyResourceUpdated(t *testing.T) {
+	const r1, r2 = "file:///r1", "file:///r2"
+	for _, tc := range []struct {
+		name      string
+		version   string // protocol version of session A
+		subscribe string // URI session A subscribes to, if any
+		notify    string // URI session A is notified about
+		wantA     bool
+	}{
+		{"subscribed", protocolVersion20260728, r1, r1, true},
+		{"other URI", protocolVersion20260728, r1, r2, false},
+		{"not subscribed", protocolVersion20260728, "", r1, false},
+		{"legacy", protocolVersion20251125, r1, r1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			server := resourceSubServer(t, make(chan string, 8), make(chan string, 8))
+
+			// open connects a client and subscribes it to uri, if set. It returns
+			// the client's events and its server session.
+			open := func(version, uri string) (chan subListenEvent, *ServerSession) {
+				t.Helper()
+				events := make(chan subListenEvent, 8)
+				ct, st := NewInMemoryTransports()
+				ss, err := server.Connect(context.Background(), st, nil)
+				if err != nil {
+					t.Fatalf("server connect: %v", err)
+				}
+				t.Cleanup(func() { ss.Close() })
+				cs, err := resourceSubClient(events).Connect(context.Background(), ct, &ClientSessionOptions{ProtocolVersion: version})
+				if err != nil {
+					t.Fatalf("client connect: %v", err)
+				}
+				t.Cleanup(func() { cs.Close() })
+				if uri != "" {
+					if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+						t.Fatalf("subscribe %s: %v", uri, err)
+					}
+				}
+				return events, ss
+			}
+			evA, ssA := open(tc.version, tc.subscribe)
+			evB, _ := open(protocolVersion20260728, r1)
+
+			var ackA subListenEvent
+			if tc.subscribe != "" && tc.version >= protocolVersion20260728 {
+				ackA = waitSubListenEvent(t, evA, "ack")
+			}
+			waitSubListenEvent(t, evB, "ack")
+
+			if err := ssA.NotifyResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: tc.notify}); err != nil {
+				t.Fatalf("NotifyResourceUpdated: %v", err)
+			}
+
+			if tc.wantA {
+				if got := waitSubListenEvent(t, evA, "updated"); got.id != ackA.id {
+					t.Errorf("session A: update subscription ID = %s, want %s", got.id, ackA.id)
+				}
+			}
+			select {
+			case e := <-evA:
+				t.Fatalf("session A received unexpected event %q (id=%s)", e.kind, e.id)
+			case e := <-evB:
+				t.Fatalf("session B received unexpected event %q (id=%s)", e.kind, e.id)
+			case <-time.After(notificationDelay * 5):
+			}
+		})
+	}
+}
+
+// TestNotifyResourceUpdated_StreamableStateless verifies that, on a stateless HTTP
+// server, NotifyResourceUpdated reaches only that client, even when the caller's
+// ctx carries the ID of an unrelated request.
+func TestNotifyResourceUpdated_StreamableStateless(t *testing.T) {
+	const uri = "file:///r1"
+	ctx := t.Context()
+	server := resourceSubServer(t, make(chan string, 8), make(chan string, 8))
+
+	listenSessions := make(chan *ServerSession, 2)
+	server.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
+		return func(ctx context.Context, method string, req Request) (Result, error) {
+			if method == methodSubscriptionsListen {
+				select {
+				case listenSessions <- req.GetSession().(*ServerSession):
+				default:
+				}
+			}
+			return next(ctx, method, req)
+		}
+	})
+	handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{Stateless: true})
+	httpServer := httptest.NewServer(mustNotPanic(t, handler))
+	t.Cleanup(httpServer.Close)
+
+	// open connects a client and subscribes it to uri. It returns the client's
+	// events, the session serving its listen, and the listen's acknowledgment.
+	open := func(t *testing.T) (chan subListenEvent, *ServerSession) {
+		t.Helper()
+		events := make(chan subListenEvent, 16)
+		c := resourceSubClient(events)
+		cs, err := c.Connect(ctx, &StreamableClientTransport{Endpoint: httpServer.URL}, &ClientSessionOptions{ProtocolVersion: protocolVersion20260728})
+		if err != nil {
+			t.Fatalf("client connect: %v", err)
+		}
+		t.Cleanup(func() { cs.Close() })
+
+		if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+			t.Fatalf("subscribe %s: %v", uri, err)
+		}
+		select {
+		case ss := <-listenSessions:
+			return events, ss
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the client's listen")
+			return nil, nil
+		}
+	}
+	evA, ssA := open(t)
+	evB, _ := open(t)
+	ackA := waitSubListenEvent(t, evA, "ack")
+	waitSubListenEvent(t, evB, "ack")
+
+	// Notify with a ctx carrying another request's ID, as a tool handler's ctx
+	// would. The notification must still go out on the listen's stream.
+	otherID, err := jsonrpc.MakeID("other-request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCtx := context.WithValue(ctx, idContextKey{}, otherID)
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"plain ctx", ctx},
+		{"context of another request", otherCtx},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ssA.NotifyResourceUpdated(tc.ctx, &ResourceUpdatedNotificationParams{URI: uri}); err != nil {
+				t.Fatalf("NotifyResourceUpdated: %v", err)
+			}
+			if got := waitSubListenEvent(t, evA, "updated"); got.id != ackA.id {
+				t.Errorf("session A: update subscription id = %s, want %s", got.id, ackA.id)
+			}
+			select {
+			case e := <-evA:
+				t.Fatalf("session A received a second event: %q", e.kind)
+			case e := <-evB:
+				t.Fatalf("session B received unexpected event %q", e.kind)
+			case <-time.After(notificationDelay * 5):
+			}
+		})
 	}
 }
 
@@ -3861,6 +4052,75 @@ func TestSubscriptionsListen_TeardownRetiresOwnRegistration(t *testing.T) {
 	})
 }
 
+// TestUnsubscribeHandlerError verifies that an UnsubscribeHandler error
+// refuses a legacy resources/unsubscribe but does not keep an ended listen
+// registered, and that the handler gets a live context at listen teardown.
+func TestUnsubscribeHandlerError(t *testing.T) {
+	const uri = "file:///r1"
+	for _, tc := range []struct {
+		name               string
+		version            string
+		wantUnsubscribeErr bool
+		wantSubscribed     bool
+		wantDeadline       bool
+	}{
+		{"ended listen", protocolVersion20260728, false, false, true},
+		{"legacy unsubscribe", protocolVersion20251125, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			type handlerCtx struct {
+				err         error
+				hasDeadline bool
+			}
+			got := make(chan handlerCtx, 1)
+			server := NewServer(testImpl, &ServerOptions{
+				SubscribeHandler: func(context.Context, *SubscribeRequest) error { return nil },
+				UnsubscribeHandler: func(ctx context.Context, _ *UnsubscribeRequest) error {
+					_, ok := ctx.Deadline()
+					got <- handlerCtx{ctx.Err(), ok}
+					return errors.New("boom")
+				},
+			})
+			server.AddResource(&Resource{Name: "r1", URI: uri}, nil)
+			ct, st := NewInMemoryTransports()
+			ss, err := server.Connect(ctx, st, nil)
+			if err != nil {
+				t.Fatalf("server connect: %v", err)
+			}
+			defer ss.Close()
+			client := NewClient(testImpl, nil)
+			cs, err := client.Connect(ctx, ct,
+				&ClientSessionOptions{ProtocolVersion: tc.version})
+			if err != nil {
+				t.Fatalf("client connect: %v", err)
+			}
+			defer cs.Close()
+			if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			waitForResourceSubscription(t, server, uri, true)
+			err = cs.Unsubscribe(ctx, &UnsubscribeParams{URI: uri})
+			if gotErr := err != nil; gotErr != tc.wantUnsubscribeErr {
+				t.Fatalf("Unsubscribe error = %v, want error: %t", err, tc.wantUnsubscribeErr)
+			}
+			var gotCtx handlerCtx
+			select {
+			case gotCtx = <-got:
+			case <-time.After(5 * time.Second):
+				t.Fatal("UnsubscribeHandler was not called")
+			}
+			if gotCtx.err != nil {
+				t.Errorf("handler context: got err %v, want nil", gotCtx.err)
+			}
+			if tc.wantDeadline && !gotCtx.hasDeadline {
+				t.Error("handler context: got no deadline, want one")
+			}
+			waitForResourceSubscription(t, server, uri, tc.wantSubscribed)
+		})
+	}
+}
+
 // waitListens waits until the server session has exactly n listens in
 // flight, which is how a test knows that a cancelled listen has finished
 // unwinding.
@@ -3896,21 +4156,7 @@ func TestSubscriptionsListen_ResubscribeOutlivesEarlierTeardown(t *testing.T) {
 	defer ss.Close()
 
 	events := make(chan subListenEvent, 16)
-	c := NewClient(testImpl, &ClientOptions{
-		ResourceUpdatedHandler: func(_ context.Context, req *ResourceUpdatedNotificationRequest) {
-			events <- subListenEvent{"updated", fmt.Sprint(req.Params.Meta[MetaKeySubscriptionID])}
-		},
-	})
-	c.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
-		return func(ctx context.Context, method string, req Request) (Result, error) {
-			if method == notificationSubscriptionsAck {
-				if cr, ok := req.(*ClientRequest[*SubscriptionsAcknowledgedParams]); ok && cr.Params != nil {
-					events <- subListenEvent{"ack", fmt.Sprint(cr.Params.Meta[MetaKeySubscriptionID])}
-				}
-			}
-			return next(ctx, method, req)
-		}
-	})
+	c := resourceSubClient(events)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cs, err := c.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20260728})
@@ -3998,21 +4244,7 @@ func newURIListens(t *testing.T, uri string) *uriListens {
 	t.Cleanup(func() { ss.Close() })
 	f.ss = ss
 
-	c := NewClient(testImpl, &ClientOptions{
-		ResourceUpdatedHandler: func(_ context.Context, req *ResourceUpdatedNotificationRequest) {
-			f.events <- subListenEvent{"updated", fmt.Sprint(req.Params.Meta[MetaKeySubscriptionID])}
-		},
-	})
-	c.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
-		return func(ctx context.Context, method string, req Request) (Result, error) {
-			if method == notificationSubscriptionsAck {
-				if cr, ok := req.(*ClientRequest[*SubscriptionsAcknowledgedParams]); ok && cr.Params != nil {
-					f.events <- subListenEvent{"ack", fmt.Sprint(cr.Params.Meta[MetaKeySubscriptionID])}
-				}
-			}
-			return next(ctx, method, req)
-		}
-	})
+	c := resourceSubClient(f.events)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	f.ctx = ctx
@@ -4534,6 +4766,158 @@ func listenIDsCount(ss *ServerSession) int {
 	return len(ss.listenIDs)
 }
 
+// TestServerCloseRacesListen is the regression test for
+// modelcontextprotocol/go-sdk#1568: a subscriptions/listen that is read off
+// the transport but only reaches ServerSession.handle after Close has
+// snapshotted listenIDs must fail early, not park forever and deadlock
+// Close. The interleaving is forced deterministically: a blocking
+// notification handler stalls handleAsync, so the listen queues behind it
+// while Close runs.
+func TestServerCloseRacesListen(t *testing.T) {
+	ctx := context.Background()
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var enteredOnce, unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	defer release() // do not leave handleAsync parked on failure paths
+	// The canceller preempter logs this message when it processes a
+	// notifications/cancelled. readIncoming processes messages sequentially,
+	// so observing the log for a cancellation sent after the listen proves
+	// the listen has already been accepted into the handler queue (and
+	// cannot be rejected as shutting down instead of exercising the fix).
+	cancelSeen := make(chan struct{})
+	var cancelOnce sync.Once
+	logger := slog.New(&cancelLogHandler{seen: cancelSeen, once: &cancelOnce})
+	srv := NewServer(testImpl, &ServerOptions{
+		Logger: logger,
+		ProgressNotificationHandler: func(context.Context, *ProgressNotificationServerRequest) {
+			enteredOnce.Do(func() { close(entered) })
+			<-unblock
+		},
+	})
+	// A registered tool makes the server agree to ToolsListChanged, so an
+	// accepted listen parks instead of returning immediately.
+	AddTool(srv, &Tool{Name: "t"}, sayHi)
+	// The signal writer reports when the listen frame has been written, so
+	// the cancellation barrier below cannot overtake it on the wire.
+	listenWritten := make(chan struct{})
+	var listenWrittenOnce sync.Once
+	clientToServerR, clientToServerW := io.Pipe()
+	serverToClientR, serverToClientW := io.Pipe()
+	ss, err := srv.Connect(ctx, &IOTransport{Reader: clientToServerR, Writer: serverToClientW}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := NewClient(testImpl, nil).Connect(ctx, &IOTransport{
+		Reader: serverToClientR,
+		Writer: &signalWriter{w: clientToServerW, substr: []byte(methodSubscriptionsListen), seen: listenWritten, once: &listenWrittenOnce},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	// Stall handleAsync in the notification handler: notifications do not
+	// call jsonrpc2.Async, so nothing queued behind this one is handled
+	// until unblock is closed.
+	go cs.NotifyProgress(ctx, &ProgressNotificationParams{ProgressToken: "p", Progress: 1})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("progress notification handler was not entered")
+	}
+
+	// Queue a subscriptions/listen behind the blocked notification.
+	listenCtx, cancelListen := context.WithCancel(ctx)
+	defer cancelListen()
+	listenErr := make(chan error, 1)
+	go func() {
+		listenErr <- cs.subscriptionsListen(listenCtx, &SubscriptionsListenParams{
+			Notifications: &NotificationSubscriptions{ToolsListChanged: true},
+		})
+	}()
+	select {
+	case <-listenWritten:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not write the subscriptions/listen frame")
+	}
+	// Barrier: a cancellation for an unknown ID, sent after the listen.
+	// Once the server logs it, the listen is in the handler queue.
+	if err := cs.conn.Notify(ctx, notificationCancelled, &CancelledParams{RequestID: 999999}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not process the cancellation barrier")
+	}
+	if n := listenIDsCount(ss); n != 0 {
+		t.Fatalf("listen registered early: %d listen IDs, want 0 (it should still be queued)", n)
+	}
+
+	// Close snapshots the (empty) listenIDs and waits in conn.Close for
+	// the blocked notification to drain.
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- ss.Close() }()
+	waitUntil(t, 5*time.Second, "ss.closing to be set", func() bool {
+		ss.mu.Lock()
+		defer ss.mu.Unlock()
+		return ss.closing
+	})
+
+	// Release handleAsync: the late listen now reaches ss.handle, after
+	// Close has started.
+	release()
+	select {
+	case <-closeErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServerSession.Close did not return")
+	}
+	select {
+	case err := <-listenErr:
+		if !errors.Is(err, ErrConnectionClosed) {
+			t.Fatalf("late listen error = %v, want ErrConnectionClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("client listen did not return")
+	}
+}
+
+// cancelLogHandler signals when the server logs that the peer cancelled a
+// request; see TestServerCloseRacesListen.
+type cancelLogHandler struct {
+	seen chan struct{}
+	once *sync.Once
+}
+
+func (h *cancelLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *cancelLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "request cancelled by the peer" {
+		h.once.Do(func() { close(h.seen) })
+	}
+	return nil
+}
+func (h *cancelLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *cancelLogHandler) WithGroup(string) slog.Handler      { return h }
+
+// signalWriter signals when a frame containing substr has been written.
+type signalWriter struct {
+	w      io.WriteCloser
+	substr []byte
+	seen   chan struct{}
+	once   *sync.Once
+}
+
+func (s *signalWriter) Write(p []byte) (int, error) {
+	n, err := s.w.Write(p)
+	if bytes.Contains(p, s.substr) {
+		s.once.Do(func() { close(s.seen) })
+	}
+	return n, err
+}
+
+func (s *signalWriter) Close() error { return s.w.Close() }
+
 // A completed listen stream must not leave a stale entry in the session.
 func TestListenPrunedAfterSingleCompletion(t *testing.T) {
 	cs, ss, cleanup := basicClientServerConnection(t, nil, nil, func(s *Server) {
@@ -5027,5 +5411,83 @@ func TestResourceSubscriptions_GenGuard(t *testing.T) {
 	// Clearing an absent URI is a no-op, not a panic.
 	if cs.clearResourceSubIfGen("file:///gone", 1) {
 		t.Fatal("clearing an absent URI reported a deletion")
+	}
+}
+
+func TestCustomMethodRegistrationPreservesReaders(t *testing.T) {
+	c := NewClient(testImpl, nil)
+	session := &ClientSession{client: c}
+	before := session.sendingMethodInfos()
+	const method = "example/custom"
+	if err := AddSendingCustomMethod[*ListToolsParams, *ListToolsResult](c, method); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := before[method]; ok {
+		t.Fatal("registration changed a previously returned method map")
+	}
+	if _, ok := session.sendingMethodInfos()[method]; !ok {
+		t.Fatal("new reader did not see the registration")
+	}
+}
+
+// TestNotificationHandlerCancelledOnDisconnect verifies that a notification
+// handler waiting on its context is cancelled when the peer goes away, so that
+// the session's Wait returns (modelcontextprotocol/go-sdk#1565).
+func TestNotificationHandlerCancelledOnDisconnect(t *testing.T) {
+	for _, side := range []string{"server", "client"} {
+		t.Run(side, func(t *testing.T) {
+			ctx := context.Background()
+			impl := &Implementation{Name: "test", Version: "v0.0.1"}
+			started := make(chan struct{})
+			cancelled := make(chan error, 1)
+			park := func(ctx context.Context) {
+				close(started)
+				<-ctx.Done()
+				cancelled <- context.Cause(ctx)
+			}
+			server := NewServer(impl, &ServerOptions{
+				ProgressNotificationHandler: func(ctx context.Context, _ *ProgressNotificationServerRequest) { park(ctx) },
+			})
+			client := NewClient(impl, &ClientOptions{
+				ProgressNotificationHandler: func(ctx context.Context, _ *ProgressNotificationClientRequest) { park(ctx) },
+			})
+
+			clientToServerR, clientToServerW := io.Pipe()
+			serverToClientR, serverToClientW := io.Pipe()
+			ss, err := server.Connect(ctx, &IOTransport{Reader: clientToServerR, Writer: serverToClientW}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs, err := client.Connect(ctx, &IOTransport{Reader: serverToClientR, Writer: clientToServerW}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			params := &ProgressNotificationParams{ProgressToken: "p", Progress: 1}
+			var wait func() error
+			if side == "server" {
+				go cs.NotifyProgress(ctx, params)
+				<-started
+				clientToServerW.Close() // the client goes away
+				wait = ss.Wait
+			} else {
+				go ss.NotifyProgress(ctx, params)
+				<-started
+				serverToClientW.Close() // the server goes away
+				wait = cs.Wait
+			}
+
+			select {
+			case <-cancelled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("notification handler's context was not cancelled after the peer went away")
+			}
+			waited := make(chan error, 1)
+			go func() { waited <- wait() }()
+			select {
+			case <-waited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Wait did not return after the peer went away")
+			}
+		})
 	}
 }

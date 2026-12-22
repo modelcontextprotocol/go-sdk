@@ -77,10 +77,13 @@ func TestValidateAuthServerMetaURLs(t *testing.T) {
 		{"jwks_uri", func(m *AuthServerMeta) { m.JWKSURI = "data:text/html,test" }},
 		{"registration_endpoint", func(m *AuthServerMeta) { m.RegistrationEndpoint = "vbscript:test" }},
 		{"service_documentation", func(m *AuthServerMeta) { m.ServiceDocumentation = "javascript:void(0)" }},
+		{"service_documentation non-http", func(m *AuthServerMeta) { m.ServiceDocumentation = "ftp://example.com/docs" }},
 		{"op_policy_uri", func(m *AuthServerMeta) { m.OpPolicyURI = "javascript:x" }},
 		{"op_tos_uri", func(m *AuthServerMeta) { m.OpTOSURI = "data:,test" }},
 		{"revocation_endpoint", func(m *AuthServerMeta) { m.RevocationEndpoint = "javascript:1" }},
 		{"introspection_endpoint", func(m *AuthServerMeta) { m.IntrospectionEndpoint = "javascript:2" }},
+		{"authorization_endpoint non-http loopback", func(m *AuthServerMeta) { m.AuthorizationEndpoint = "ftp://localhost/authorize" }},
+		{"token_endpoint non-http loopback", func(m *AuthServerMeta) { m.TokenEndpoint = "file://127.0.0.1/token" }},
 	}
 
 	for _, tt := range dangerousFields {
@@ -91,10 +94,11 @@ func TestValidateAuthServerMetaURLs(t *testing.T) {
 			tt.setField(&meta)
 
 			err := validateAuthServerMetaURLs(&meta)
+			wantField := strings.Split(tt.name, " ")[0]
 			if err == nil {
 				t.Errorf("validateAuthServerMetaURLs(): got nil error, want error for dangerous %s", tt.name)
-			} else if !strings.Contains(err.Error(), tt.name) {
-				t.Errorf("validateAuthServerMetaURLs(): got error %v, want error containing %q", err, tt.name)
+			} else if !strings.Contains(err.Error(), wantField) {
+				t.Errorf("validateAuthServerMetaURLs(): got error %v, want error containing %q", err, wantField)
 			}
 		})
 	}
