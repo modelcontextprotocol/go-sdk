@@ -5932,3 +5932,175 @@ func TestStreamableGetServerCalledOnceForNewPOST(t *testing.T) {
 		handler.closeAll()
 	})
 }
+
+// TestStreamableStateless_MissingProtocolVersionHeader verifies that a
+// stateless server honors [§2.7] of the 2025-06-18 spec when the request
+// omits the MCP-Protocol-Version header: the server assumes 2025-03-26 and
+// rejects the request with 400 if that version is not in
+// [ServerOptions.SupportedProtocolVersions], unless the body is a lone
+// initialize (which precedes version negotiation) or carries
+// _meta.protocolVersion >= 2026-07-28 (which fails with CodeHeaderMismatch).
+//
+// [§2.7]: https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#protocol-version-header
+func TestStreamableStateless_MissingProtocolVersionHeader(t *testing.T) {
+	tests := []struct {
+		name              string
+		supportedVersions []string
+		body              string
+		wantStatus        int
+		wantErrCode       int64 // 0 if no JSON-RPC error is expected
+	}{
+		{
+			name:              "single call",
+			supportedVersions: []string{protocolVersion20260728, protocolVersion20251125, protocolVersion20250618},
+			body:              `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+			wantStatus:        http.StatusBadRequest,
+			wantErrCode:       CodeUnsupportedProtocolVersion,
+		},
+		{
+			name:              "batched ping",
+			supportedVersions: []string{protocolVersion20260728, protocolVersion20251125, protocolVersion20250618},
+			body:              `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]`,
+			wantStatus:        http.StatusBadRequest,
+			wantErrCode:       CodeUnsupportedProtocolVersion,
+		},
+		{
+			name:              "single-element batched initialize",
+			supportedVersions: []string{protocolVersion20260728, protocolVersion20251125, protocolVersion20250618},
+			body:              `[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"v1"}}}]`,
+			wantStatus:        http.StatusBadRequest,
+			wantErrCode:       CodeUnsupportedProtocolVersion,
+		},
+		{
+			name:              "single initialize",
+			supportedVersions: []string{protocolVersion20260728, protocolVersion20251125, protocolVersion20250618},
+			body:              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"v1"}}}`,
+			wantStatus:        http.StatusOK,
+		},
+		{
+			name:              "new-protocol call without header",
+			supportedVersions: []string{protocolVersion20260728, protocolVersion20251125, protocolVersion20250618},
+			body:              `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`,
+			wantStatus:        http.StatusBadRequest,
+			wantErrCode:       CodeHeaderMismatch,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := NewServer(testImpl, &ServerOptions{SupportedProtocolVersions: tc.supportedVersions})
+			handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{
+				Stateless:    true,
+				JSONResponse: true,
+			})
+			defer handler.closeAll()
+
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", rec.Code, tc.wantStatus, rec.Body)
+			}
+			if tc.wantErrCode != 0 {
+				var env struct {
+					Error struct {
+						Code int64 `json:"code"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+					t.Fatalf("decoding JSON-RPC error: %v; body = %s", err, rec.Body)
+				}
+				if env.Error.Code != tc.wantErrCode {
+					t.Errorf("JSON-RPC error code = %d, want %d; body = %s", env.Error.Code, tc.wantErrCode, rec.Body)
+				}
+			}
+		})
+	}
+}
+
+// TestStreamableStateful_MissingProtocolVersionHeader verifies how a stateful
+// server handles POST requests that omit MCP-Protocol-Version: established
+// sessions fall back to their negotiated version, and new sessions validate the
+// assumed 2025-03-26 fallback against [ServerOptions.SupportedProtocolVersions].
+func TestStreamableStateful_MissingProtocolVersionHeader(t *testing.T) {
+	tests := []struct {
+		name              string
+		supportedVersions []string
+		getSessionID      func() string
+		initVersion       string // if non-empty, initialize a session first
+		body              string
+		wantStatus        int
+	}{
+		{
+			name:        "post-init/negotiated 2025-11-25 rejects batch",
+			initVersion: protocolVersion20251125,
+			body:        `[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"ping"}]`,
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "post-init/negotiated 2025-03-26 accepts batch",
+			initVersion: protocolVersion20250326,
+			body:        `[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"ping"}]`,
+			wantStatus:  http.StatusOK,
+		},
+		{
+			name:              "pre-init/excluded 2025-03-26 rejects batch",
+			supportedVersions: []string{protocolVersion20260728, protocolVersion20251125, protocolVersion20250618},
+			body:              `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]`,
+			wantStatus:        http.StatusBadRequest,
+		},
+		{
+			name:              "empty session ID/excluded 2025-03-26 rejects call",
+			supportedVersions: []string{protocolVersion20260728, protocolVersion20251125, protocolVersion20250618},
+			getSessionID:      func() string { return "" },
+			body:              `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+			wantStatus:        http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := NewServer(testImpl, &ServerOptions{
+				SupportedProtocolVersions: tc.supportedVersions,
+				GetSessionID:              tc.getSessionID,
+			})
+			handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{
+				JSONResponse: true,
+			})
+			defer handler.closeAll()
+
+			post := func(body, sessionID string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				if sessionID != "" {
+					req.Header.Set(sessionIDHeader, sessionID)
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				return rec
+			}
+
+			var sessionID string
+			if tc.initVersion != "" {
+				initBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":%q,"capabilities":{},"clientInfo":{"name":"t","version":"v1"}}}`, tc.initVersion)
+				initRec := post(initBody, "")
+				if initRec.Code != http.StatusOK {
+					t.Fatalf("initialize status = %d, want 200; body = %s", initRec.Code, initRec.Body)
+				}
+				sessionID = initRec.Header().Get(sessionIDHeader)
+				if sessionID == "" {
+					t.Fatal("initialize response missing session ID")
+				}
+			}
+
+			rec := post(tc.body, sessionID)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", rec.Code, tc.wantStatus, rec.Body)
+			}
+		})
+	}
+}

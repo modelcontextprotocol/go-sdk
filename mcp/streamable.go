@@ -414,7 +414,7 @@ func (h *StreamableHTTPHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 // 2026-07-28 on is accepted here even if unsupported: [ServerSession.handle]
 // validates it against the request's _meta. id is the ID of the request, if
 // known, for a JSON-RPC error response.
-func (h *StreamableHTTPHandler) validateProtocolVersion(w http.ResponseWriter, protocolVersion string, server *Server, id jsonrpc.ID) bool {
+func validateProtocolVersion(w http.ResponseWriter, protocolVersion string, server *Server, id jsonrpc.ID, stateless bool) bool {
 	supportedVersions := supportedProtocolVersions
 	if server != nil {
 		supportedVersions = server.protocolVersions
@@ -424,7 +424,7 @@ func (h *StreamableHTTPHandler) validateProtocolVersion(w http.ResponseWriter, p
 	}
 	// A stateless server that supports 2026-07-28 answers with the JSON-RPC
 	// error that version requires, whichever era the request is from.
-	if h.opts.Stateless && plaintextversionrejection != "1" &&
+	if stateless && plaintextversionrejection != "1" &&
 		slices.ContainsFunc(supportedVersions, func(v string) bool { return v >= protocolVersion20260728 }) {
 		data, _ := json.Marshal(UnsupportedProtocolVersionData{
 			Supported: supportedVersions,
@@ -452,15 +452,7 @@ func (h *StreamableHTTPHandler) serveStateless(w http.ResponseWriter, req *http.
 		return
 	}
 
-	if baseMediaType(req.Header.Get("Content-Type")) != "application/json" {
-		http.Error(w, "Content-Type must be 'application/json'", http.StatusUnsupportedMediaType)
-		return
-	}
-
-	// Accept must contain both 'application/json' and 'text/event-stream'.
-	jsonOK, streamOK := streamableAccepts(req.Header.Values("Accept"))
-	if !jsonOK || !streamOK {
-		http.Error(w, "Accept must contain both 'application/json' and 'text/event-stream'", http.StatusBadRequest)
+	if !validatePOSTHeaders(w, req) {
 		return
 	}
 
@@ -480,7 +472,7 @@ func (h *StreamableHTTPHandler) serveStateless(w http.ResponseWriter, req *http.
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), server, info.callID) {
+	if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), server, info.callID, h.opts.Stateless) {
 		return
 	}
 
@@ -506,7 +498,7 @@ type ephemeralConnectInfo struct {
 }
 
 // ephemeralConnectOpts peeks at the request body to determine connection
-// parameters and whether protocol version >= 2026-06-30 (SEP-2575).
+// parameters and whether protocol version >= 2026-07-28 (SEP-2575).
 //
 // For old-protocol requests, default session state is synthesized so that
 // the session's init gate doesn't reject the request.
@@ -550,21 +542,20 @@ func (h *StreamableHTTPHandler) ephemeralConnectOpts(req *http.Request) (*epheme
 	}
 
 	state := new(ServerSessionState)
-	// Only synthesize fake InitializeParams/InitializedParams for old-protocol
-	// requests.
-	if !hasInitialize && !usesNewProtocol {
-		state.InitializeParams = &InitializeParams{
-			ProtocolVersion: protocolVersion,
-		}
-		// The header carries the version an earlier handshake settled on, or the
-		// 2025-03-26 the transports spec has a server assume without one; either
-		// way it is the version this request is served under, not only declared.
-		state.NegotiatedProtocolVersion = protocolVersion
-	}
-	if !hasInitialized && !usesNewProtocol {
-		state.InitializedParams = new(InitializedParams)
-	}
+	// Only synthesize fake session state for old-protocol requests.
 	if !usesNewProtocol {
+		if !hasInitialize {
+			state.InitializeParams = &InitializeParams{
+				ProtocolVersion: protocolVersion,
+			}
+			// The header carries the version an earlier handshake settled on, or the
+			// 2025-03-26 the transports spec has a server assume without one; either
+			// way it is the version this request is served under, not only declared.
+			state.NegotiatedProtocolVersion = protocolVersion
+		}
+		if !hasInitialized {
+			state.InitializedParams = new(InitializedParams)
+		}
 		state.LogLevel = "info"
 	}
 	return &ephemeralConnectInfo{
@@ -657,7 +648,7 @@ func (h *StreamableHTTPHandler) serveStatefulGET(w http.ResponseWriter, req *htt
 	if !ok {
 		return
 	}
-	if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}) {
+	if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}, h.opts.Stateless) {
 		return
 	}
 
@@ -677,7 +668,7 @@ func (h *StreamableHTTPHandler) serveStatefulDELETE(w http.ResponseWriter, req *
 	if !ok {
 		return
 	}
-	if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}) {
+	if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}, h.opts.Stateless) {
 		return
 	}
 
@@ -690,14 +681,7 @@ func (h *StreamableHTTPHandler) serveStatefulDELETE(w http.ResponseWriter, req *
 // ID, a new session is created (this is the normal path for the first
 // initialize request).
 func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *http.Request) {
-	if baseMediaType(req.Header.Get("Content-Type")) != "application/json" {
-		http.Error(w, "Content-Type must be 'application/json'", http.StatusUnsupportedMediaType)
-		return
-	}
-
-	jsonOK, streamOK := streamableAccepts(req.Header.Values("Accept"))
-	if !jsonOK || !streamOK {
-		http.Error(w, "Accept must contain both 'application/json' and 'text/event-stream'", http.StatusBadRequest)
+	if !validatePOSTHeaders(w, req) {
 		return
 	}
 
@@ -709,7 +693,7 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 		if !ok {
 			return
 		}
-		if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}) {
+		if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}, h.opts.Stateless) {
 			return
 		}
 		sessInfo.startPOST()
@@ -720,7 +704,7 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 
 	// No session ID: create a new session.
 	server := h.getServer(req)
-	if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), server, jsonrpc.ID{}) {
+	if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), server, jsonrpc.ID{}, h.opts.Stateless) {
 		return
 	}
 	if server == nil {
@@ -808,6 +792,19 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 	sessInfo.startPOST()
 	defer sessInfo.endPOST()
 	sessInfo.transport.ServeHTTP(w, req)
+}
+
+func validatePOSTHeaders(w http.ResponseWriter, req *http.Request) bool {
+	if baseMediaType(req.Header.Get("Content-Type")) != "application/json" {
+		http.Error(w, "Content-Type must be 'application/json'", http.StatusUnsupportedMediaType)
+		return false
+	}
+	jsonOK, streamOK := streamableAccepts(req.Header.Values("Accept"))
+	if !jsonOK || !streamOK {
+		http.Error(w, "Accept must contain both 'application/json' and 'text/event-stream'", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 func streamableAccepts(values []string) (jsonOK, streamOK bool) {
@@ -1009,7 +1006,13 @@ type streamableServerConn struct {
 	//
 	// Lifecycle: requestStreams persist until their response is received.
 	requestStreams map[jsonrpc.ID]string
+
+	// protocolVersion is the version negotiated for this session, updated via
+	// serverSessionUpdated.
+	protocolVersion string
 }
+
+var _ serverConnection = (*streamableServerConn)(nil)
 
 func (c *streamableServerConn) SessionID() string {
 	return c.sessionID
@@ -1022,6 +1025,35 @@ func (c *streamableServerConn) SessionID() string {
 // the client TCP-disconnects.
 func (c *streamableServerConn) propagateCancellation() bool {
 	return c.shouldPropagateCancellation
+}
+
+// serverSessionUpdated implements [serverConnection].
+func (c *streamableServerConn) serverSessionUpdated(state ServerSessionState) {
+	c.mu.Lock()
+	c.protocolVersion = state.NegotiatedProtocolVersion
+	c.mu.Unlock()
+}
+
+func (c *streamableServerConn) negotiatedProtocolVersion() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.protocolVersion
+}
+
+// resolveProtocolVersion returns the protocol version for an incoming HTTP
+// request per [§2.7] of the 2025-06-18 spec: the MCP-Protocol-Version header
+// if present, otherwise the version negotiated for this session, otherwise the
+// backwards-compatibility fallback 2025-03-26.
+//
+// [§2.7]: https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#protocol-version-header
+func (c *streamableServerConn) resolveProtocolVersion(ctx context.Context) string {
+	if v := protocolVersionFromContext(ctx); v != "" {
+		return v
+	}
+	if v := c.negotiatedProtocolVersion(); v != "" {
+		return v
+	}
+	return protocolVersion20250326
 }
 
 // A stream is a single logical stream of SSE events within a server session.
@@ -1418,8 +1450,6 @@ func (t *StreamableServerTransport) ServeHTTP(w http.ResponseWriter, req *http.R
 
 // serveGET streams messages to a hanging http GET, with stream ID and last
 // message parsed from the Last-Event-ID header.
-//
-// It returns an HTTP status code and error message.
 func (c *streamableServerConn) serveGET(w http.ResponseWriter, req *http.Request) {
 	// streamID "" corresponds to the default GET request.
 	streamID := ""
@@ -1442,10 +1472,7 @@ func (c *streamableServerConn) serveGET(w http.ResponseWriter, req *http.Request
 
 	ctx := req.Context()
 
-	protocolVersion := protocolVersionFromContext(ctx)
-	if protocolVersion == "" {
-		protocolVersion = protocolVersion20250326
-	}
+	protocolVersion := c.resolveProtocolVersion(ctx)
 
 	stream, done := c.acquireStream(ctx, w, streamID, lastIdx, protocolVersion)
 	if stream == nil {
@@ -1608,15 +1635,12 @@ func (c *streamableServerConn) acquireStream(ctx context.Context, w http.Respons
 // servePOST handles an incoming message, and replies with either an outgoing
 // message stream or single response object, depending on whether the
 // jsonResponse option is set.
-//
-// It returns an HTTP status code and error message.
 func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Request) {
 	if len(req.Header.Values(lastEventIDHeader)) > 0 {
 		http.Error(w, "can't send Last-Event-ID for POST request", http.StatusBadRequest)
 		return
 	}
 
-	// Read incoming messages.
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
 		var mbe *http.MaxBytesError
@@ -1632,7 +1656,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 		return
 	}
 	// TODO(#674): once we've documented the support matrix for 2025-03-26 and
-	// earlier, drop support for matching entirely; that will simplify this
+	// earlier, drop support for batching entirely; that will simplify this
 	// logic.
 	incoming, isBatch, err := readBatch(body)
 	if err != nil {
@@ -1643,10 +1667,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 		c.onRequestSummary(req.Context(), summarizeStreamableHTTPRequest(incoming[0]))
 	}
 
-	protocolVersion := protocolVersionFromContext(req.Context())
-	if protocolVersion == "" {
-		protocolVersion = protocolVersion20250326
-	}
+	protocolVersion := c.resolveProtocolVersion(req.Context())
 
 	if isBatch && protocolVersion >= protocolVersion20250618 {
 		http.Error(w, fmt.Sprintf("JSON-RPC batching is not supported in %s and later (request version: %s)", protocolVersion20250618, protocolVersion), http.StatusBadRequest)
@@ -1661,6 +1682,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 	// }
 
 	calls := make(map[jsonrpc.ID]struct{})
+	var callID jsonrpc.ID
 	tokenInfo := auth.TokenInfoFromContext(req.Context())
 	isInitialize := false
 	isSubscriptionsListen := false
@@ -1710,10 +1732,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 			// excluded.
 			//
 			// TODO: this validation can be moved within validateMcpHeaders.
-			var metaVersion string
-			if meta := extractRequestMeta(jreq.Params); meta != nil {
-				metaVersion, _ = meta[MetaKeyProtocolVersion].(string)
-			}
+			metaVersion := protocolVersionFromMessage(jreq)
 			if protocolVersion >= protocolVersion20260728 || metaVersion >= protocolVersion20260728 {
 				// Extract again the protocol version from the context to see what the client
 				// is advertising in the Mcp-Protocol-Version HTTP header.
@@ -1794,6 +1813,9 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 			}
 			if jreq.IsCall() {
 				calls[jreq.ID] = struct{}{}
+				if !isBatch {
+					callID = jreq.ID
+				}
 				// See the doc for CloseSSEStream: allow the request handler to
 				// explicitly close the ongoing stream.
 				jreq.Extra.(*RequestExtra).CloseSSEStream = func(args CloseSSEStreamArgs) {
@@ -1819,20 +1841,23 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 		}
 	}
 
+	if protocolVersionFromContext(req.Context()) == "" && (isBatch || !isInitialize) {
+		if !validateProtocolVersion(w, protocolVersion, c.server, callID, c.stateless) {
+			return
+		}
+	}
+
 	// Validate MCP standard headers (Mcp-Method, Mcp-Name, Mcp-Param-*)
 	if !isBatch && len(incoming) == 1 {
 		if err := validateMcpHeaders(req.Header, incoming[0], c.toolLookup); err != nil {
-			resp := &jsonrpc.Response{
-				Error: jsonrpc2.NewError(CodeHeaderMismatch, err.Error()),
-			}
+			var id jsonrpc.ID
 			if jreq, ok := incoming[0].(*jsonrpc.Request); ok {
-				resp.ID = jreq.ID
+				id = jreq.ID
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			if data, err := jsonrpc2.EncodeMessage(resp); err == nil {
-				w.Write(data)
-			}
+			writeJSONRPCError(w, http.StatusBadRequest, id, &jsonrpc.Error{
+				Code:    CodeHeaderMismatch,
+				Message: err.Error(),
+			})
 			return
 		}
 	}
