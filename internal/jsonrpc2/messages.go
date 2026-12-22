@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"reflect"
 
 	internaljson "github.com/modelcontextprotocol/go-sdk/internal/json"
 )
@@ -87,6 +89,10 @@ type Response struct {
 	// Extra is additional information that does not appear on the wire. It can be
 	// used to pass information from the underlying transport to the application.
 	Extra any
+	// wireResult is Result as NewResponse took it from MarshalJSON and
+	// validForWire accepted it. EncodeMessage writes Result as is only while
+	// Result is still this slice.
+	wireResult json.RawMessage
 }
 
 // StringID creates a new string request identifier.
@@ -127,8 +133,12 @@ func (msg *Request) marshal(to *wireCombined) {
 // NewResponse constructs a new Response message that is a reply to the
 // supplied. If err is set result may be ignored.
 func NewResponse(id ID, result any, rerr error) (*Response, error) {
-	r, merr := marshalToRaw(result)
-	return &Response{ID: id, Result: r, Error: rerr}, merr
+	r, forWire, merr := marshalResult(result)
+	resp := &Response{ID: id, Result: r, Error: rerr}
+	if forWire {
+		resp.wireResult = r
+	}
+	return resp, merr
 }
 
 func (msg *Response) marshal(to *wireCombined) {
@@ -157,6 +167,11 @@ func toWireError(err error) *WireError {
 }
 
 func EncodeMessage(msg Message) ([]byte, error) {
+	if resp, ok := msg.(*Response); ok {
+		if data, ok := encodeResult(resp); ok {
+			return data, nil
+		}
+	}
 	wire := wireCombined{VersionTag: wireVersion}
 	msg.marshal(&wire)
 	data, err := jsonMarshal(&wire)
@@ -246,14 +261,52 @@ func DecodeMessage(data []byte) (Message, error) {
 }
 
 func marshalToRaw(obj any) (json.RawMessage, error) {
+	data, _, err := marshalResult(obj)
+	return data, err
+}
+
+// marshalResult is marshalToRaw that also reports whether the output is a
+// MarshalJSON output used as is, which EncodeMessage can then write as is.
+func marshalResult(obj any) (json.RawMessage, bool, error) {
 	if obj == nil {
-		return nil, nil
+		return nil, false, nil
+	}
+	// Use a Marshaler's output as is, to save a copy of a large result.
+	// The encoder writes null for a nil pointer, so leave those to it, and
+	// a json.RawMessage is the caller's buffer, so let the encoder copy it.
+	v := reflect.ValueOf(obj)
+	m, ok := obj.(json.Marshaler)
+	switch obj.(type) {
+	case json.RawMessage, *json.RawMessage:
+		ok = false
+	}
+	if ok && (v.Kind() != reflect.Pointer || !v.IsNil()) {
+		data, err := m.MarshalJSON()
+		if err != nil {
+			return nil, false, &json.MarshalerError{Type: reflect.TypeOf(obj), Err: err}
+		}
+		if validForWire(data) {
+			return json.RawMessage(data), true, nil
+		}
+		// A nil RawMessage encodes as null; keep empty output an error.
+		if data == nil {
+			data = []byte{}
+		}
+		// Re-encode data instead of obj, so MarshalJSON is not called again.
+		data, err = jsonMarshal(json.RawMessage(data))
+		if err != nil {
+			if merr, ok := errors.AsType[*json.MarshalerError](err); ok {
+				err = merr.Err
+			}
+			return nil, false, &json.MarshalerError{Type: reflect.TypeOf(obj), Err: err}
+		}
+		return json.RawMessage(data), false, nil
 	}
 	data, err := jsonMarshal(obj)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return json.RawMessage(data), nil
+	return json.RawMessage(data), false, nil
 }
 
 // jsonMarshal marshals obj to JSON like json.Marshal but without HTML escaping.
@@ -266,4 +319,43 @@ func jsonMarshal(obj any) ([]byte, error) {
 	}
 	// json.Encoder.Encode adds a trailing newline. Trim it to be consistent with json.Marshal.
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// encodeResult writes the envelope around a result that NewResponse took
+// from MarshalJSON as is, so a large result is not copied again. Other
+// results keep the generic encoding. It reports false when the caller must
+// encode.
+func encodeResult(resp *Response) ([]byte, bool) {
+	if !sameSlice(resp.Result, resp.wireResult) || resp.Error != nil || resp.ID.value == nil {
+		return nil, false
+	}
+	id, err := jsonMarshal(resp.ID.value)
+	if err != nil {
+		return nil, false
+	}
+	const head, sep, tail = `{"jsonrpc":"` + wireVersion + `","id":`, `,"result":`, `}`
+	// The extra byte lets the stdio transport append '\n' without a copy.
+	size := len(head) + len(id) + len(sep) + len(tail) + 1
+	if len(resp.Result) > math.MaxInt-size {
+		return nil, false
+	}
+	data := make([]byte, 0, size+len(resp.Result))
+	data = append(data, head...)
+	data = append(data, id...)
+	data = append(data, sep...)
+	data = append(data, resp.Result...)
+	data = append(data, tail...)
+	return data, true
+}
+
+// sameSlice reports whether a and b are the same non-empty slice, so a
+// Result that was replaced after NewResponse is checked again.
+func sameSlice(a, b json.RawMessage) bool {
+	return len(a) > 0 && len(a) == len(b) && &a[0] == &b[0]
+}
+
+// validForWire reports whether data is valid JSON with no line break, which
+// would split a message on stdio. Strings cannot hold a raw line break.
+func validForWire(data []byte) bool {
+	return bytes.IndexByte(data, '\n') < 0 && bytes.IndexByte(data, '\r') < 0 && json.Valid(data)
 }
