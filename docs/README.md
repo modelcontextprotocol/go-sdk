@@ -21,6 +21,10 @@ The SDK consists of several importable packages:
   [`github.com/modelcontextprotocol/go-sdk/extensions/skills`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/extensions/skills)
   package provides opt-in Skills extension support for discovery, directory
   browsing, and content verification.
+- The
+  [`github.com/modelcontextprotocol/go-sdk/extensions/servercard`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/extensions/servercard)
+  package provides experimental Server Card support for pre-connection
+  discovery.
 
 
 These docs mirror the [official MCP spec](https://modelcontextprotocol.io/specification/2026-07-28).

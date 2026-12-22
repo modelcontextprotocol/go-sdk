@@ -5,7 +5,7 @@
 !!! warning "Experimental API"
 
     Server Cards and the Go APIs in
-    [`mcp/experimental/servercard`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp/experimental/servercard)
+    [`extensions/servercard`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/extensions/servercard)
     are experimental. They may change or be removed without deprecation as
     the [Server Card extension](https://github.com/modelcontextprotocol/ext-server-card)
     from [SEP-2127](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2127)
@@ -46,7 +46,7 @@ provide an AI Catalog client or automatically discover card URLs.
 
 | JSON field | Required | Description |
 | --- | --- | --- |
-| `$schema` | Yes | The Server Card schema URL. [`BuildServerCard`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp/experimental/servercard#BuildServerCard) uses the canonical v1 schema. |
+| `$schema` | Yes | The Server Card schema URL. [`BuildServerCard`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/extensions/servercard#BuildServerCard) uses the canonical v1 schema. |
 | `name` | Yes | A stable reverse-DNS namespace/name identifier, such as `com.example/dice-roller`. |
 | `description` | Yes | A user-facing description of at most 100 characters. |
 | `version` | Yes | The exact server version. Ranges and wildcards are invalid. |
@@ -79,10 +79,10 @@ Use `BuildServerCard` with an exact implementation version, a reverse-DNS card
 name, and a short description. Add remotes, repository information, and
 namespaced metadata as needed.
 
-%include ../../mcp/experimental/servercard/servercard_example_test.go build -
+%include ../../extensions/servercard/example_test.go build -
 
 `BuildServerCard` validates the result before returning it. Call
-[`ServerCard.Validate`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp/experimental/servercard#ServerCard.Validate)
+[`ServerCard.Validate`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/extensions/servercard#ServerCard.Validate)
 again after modifying a card directly.
 
 ## Serve a card
@@ -90,7 +90,7 @@ again after modifying a card directly.
 Serve the card on a public route that does not require MCP authentication.
 `Mount` registers the handler on an `http.ServeMux`:
 
-%include ../../mcp/experimental/servercard/servercard_example_test.go serve -
+%include ../../extensions/servercard/example_test.go serve -
 
 When the MCP transport endpoint is `/mcp`, pass `/mcp/server-card` explicitly.
 Calling `Mount` with an empty path uses `servercard.DefaultPath`
@@ -115,7 +115,7 @@ the CORS headers needed for browser clients to use them.
 Server Cards are static metadata, so they can also be generated during a build
 and hosted by a web server, object store, or CDN:
 
-%include ../../mcp/experimental/servercard/servercard_example_test.go static -
+%include ../../extensions/servercard/example_test.go static -
 
 The example uses a card returned by `BuildServerCard`, so it is already
 validated. Configure the hosting layer to return `servercard.MediaType`, allow

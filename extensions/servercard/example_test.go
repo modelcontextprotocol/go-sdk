@@ -12,8 +12,8 @@ import (
 	"net/http/httptest"
 	"os"
 
+	"github.com/modelcontextprotocol/go-sdk/extensions/servercard"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/modelcontextprotocol/go-sdk/mcp/experimental/servercard"
 )
 
 // !+build
