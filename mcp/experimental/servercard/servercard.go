@@ -56,6 +56,7 @@ var (
 	remoteURLRE              = regexp.MustCompile(`^(https?://[^\s]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}[^\s]*)$`)
 	versionRangeOperatorRE   = regexp.MustCompile(`[\^~|]|[<>]=?`)
 	versionWildcardSegmentRE = regexp.MustCompile(`(?:^|\.)[xX*](?:\.|$)`)
+	extensionKeyRE           = regexp.MustCompile(`^(?:[a-zA-Z](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)*[a-zA-Z](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?/(?:[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?)?$`)
 	versionHyphenRangeRE     = regexp.MustCompile(`^\s*[vV]?\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\s+-\s+[vV]?\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\s*$`)
 )
 
@@ -97,6 +98,16 @@ type Remote struct {
 	Headers                   []KeyValueInput  `json:"headers,omitempty"`
 	Variables                 map[string]Input `json:"variables,omitempty"`
 	SupportedProtocolVersions []string         `json:"supportedProtocolVersions,omitempty"`
+	// ExtensionsInfo carries server-level information defined by MCP
+	// extensions, keyed by prefixed extension identifier such as
+	// "io.modelcontextprotocol/events". An entry does not declare support for
+	// an extension; support is negotiated on the live connection.
+	//
+	// Clients may rely on this information for security decisions only when the
+	// card was fetched over HTTPS from the same origin as this remote's URL,
+	// without a cross-origin redirect, and never when the card was inline in an
+	// AI Catalog entry.
+	ExtensionsInfo map[string]map[string]any `json:"extensionsInfo,omitempty"`
 }
 
 // ServerCard is a static metadata document describing a remote MCP server.
@@ -162,28 +173,28 @@ func WithMeta(meta map[string]any) BuildOption {
 // BuildServerCard builds a Server Card from MCP implementation identity
 // metadata.
 //
-// The implementation provides the title, version, website URL, and icons. The
-// card name is supplied with [WithName] because MCP implementation names are
-// free-form while Server Card names must be reverse-DNS namespace/name
-// identifiers. The card description is supplied with [WithDescription].
+// The implementation provides the name, title, description, version, website
+// URL, and icons. Use [WithName] when the implementation name is not a
+// reverse-DNS namespace/name identifier, and [WithDescription] to override the
+// implementation description.
 func BuildServerCard(impl *mcp.Implementation, opts ...BuildOption) (*ServerCard, error) {
 	if impl == nil {
 		return nil, errors.New("implementation must not be nil")
 	}
-	cfg := buildOptions{}
+	cfg := buildOptions{name: impl.Name, description: impl.Description}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
 	if cfg.name == "" {
-		return nil, errors.New("server card name must be set")
+		return nil, errors.New("server card name must be set with WithName or the implementation name")
 	}
 	if impl.Version == "" {
 		return nil, errors.New("implementation version must be set to build a Server Card")
 	}
 	if cfg.description == "" {
-		return nil, errors.New("server card description must be set")
+		return nil, errors.New("server card description must be set with WithDescription or the implementation description")
 	}
 	card := &ServerCard{
 		Schema:      SchemaURL,
@@ -277,6 +288,14 @@ func (c *ServerCard) Validate() error {
 				return fmt.Errorf("server card remote %d variable %q: %w", i, name, err)
 			}
 		}
+		for key, info := range remote.ExtensionsInfo {
+			if !extensionKeyRE.MatchString(key) {
+				return fmt.Errorf("server card remote %d extensionsInfo key %q must be a prefixed _meta-style key, such as \"com.example/extension\"", i, key)
+			}
+			if info == nil {
+				return fmt.Errorf("server card remote %d extensionsInfo %q must be an object", i, key)
+			}
+		}
 		for j, header := range remote.Headers {
 			if header.Name == "" {
 				return fmt.Errorf("server card remote %d header %d name must be set", i, j)
@@ -305,7 +324,23 @@ func validateInput(input Input) error {
 
 // Handler returns an HTTP handler that serves card as a Server Card discovery
 // document.
+//
+// The card is validated and encoded once, when Handler is called; later changes
+// to card are not served. If card is invalid, the handler answers GET and HEAD
+// with 500 Internal Server Error.
 func Handler(card *ServerCard) http.Handler {
+	var (
+		body    []byte
+		etag    string
+		cardErr = card.Validate()
+	)
+	if cardErr == nil {
+		body, cardErr = json.Marshal(card)
+	}
+	if cardErr == nil {
+		sum := sha256.Sum256(body)
+		etag = `"` + hex.EncodeToString(sum[:]) + `"`
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setDiscoveryHeaders(w.Header())
 		if r.Method == http.MethodOptions {
@@ -319,19 +354,11 @@ func Handler(card *ServerCard) http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if err := card.Validate(); err != nil {
+		if cardErr != nil {
 			w.Header().Set("Cache-Control", "no-store")
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, cardErr.Error(), http.StatusInternalServerError)
 			return
 		}
-		body, err := json.Marshal(card)
-		if err != nil {
-			w.Header().Set("Cache-Control", "no-store")
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		sum := sha256.Sum256(body)
-		etag := `"` + hex.EncodeToString(sum[:]) + `"`
 		w.Header().Set("Content-Type", MediaType)
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.Header().Set("ETag", etag)
@@ -357,7 +384,7 @@ func Mount(mux *http.ServeMux, path string, card *ServerCard) {
 
 func setDiscoveryHeaders(h http.Header) {
 	h.Set("Access-Control-Allow-Origin", "*")
-	h.Set("Access-Control-Allow-Methods", http.MethodGet)
+	h.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
 	h.Set("Access-Control-Allow-Headers", "Content-Type, If-None-Match")
 	h.Set("Access-Control-Expose-Headers", "ETag")
 }

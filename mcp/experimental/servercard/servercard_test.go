@@ -62,6 +62,75 @@ func TestBuildServerCard(t *testing.T) {
 	}
 }
 
+func TestBuildServerCardFallsBackToImplementation(t *testing.T) {
+	impl := testImplementation()
+	impl.Name = "com.example/dice-roller"
+	impl.Description = "Rolls dice."
+	card, err := BuildServerCard(impl)
+	if err != nil {
+		t.Fatalf("BuildServerCard() error = %v", err)
+	}
+	if card.Name != impl.Name || card.Description != impl.Description {
+		t.Fatalf("card name, description = %q, %q; want %q, %q", card.Name, card.Description, impl.Name, impl.Description)
+	}
+
+	card, err = BuildServerCard(impl, WithName("com.example/other"), WithDescription("Other."))
+	if err != nil {
+		t.Fatalf("BuildServerCard() with overrides error = %v", err)
+	}
+	if card.Name != "com.example/other" || card.Description != "Other." {
+		t.Fatalf("card name, description = %q, %q; want overrides", card.Name, card.Description)
+	}
+}
+
+func TestValidateExtensionsInfo(t *testing.T) {
+	tests := []struct {
+		name    string
+		info    map[string]map[string]any
+		wantErr string
+	}{
+		{name: "prefixed key", info: map[string]map[string]any{"io.modelcontextprotocol/events": {"webhooks": map[string]any{}}}},
+		{name: "empty object", info: map[string]map[string]any{"com.example/ext": {}}},
+		{name: "missing prefix", info: map[string]map[string]any{"events": {}}, wantErr: "prefixed"},
+		{name: "invalid label", info: map[string]map[string]any{"1example.com/ext": {}}, wantErr: "prefixed"},
+		{name: "invalid name", info: map[string]map[string]any{"com.example/-ext": {}}, wantErr: "prefixed"},
+		{name: "null value", info: map[string]map[string]any{"com.example/ext": nil}, wantErr: "object"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
+			if err != nil {
+				t.Fatalf("BuildServerCard() error = %v", err)
+			}
+			card.Remotes = []Remote{{Type: RemoteTypeStreamableHTTP, URL: "https://example.com/mcp", ExtensionsInfo: tt.info}}
+			err = card.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() error = %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Validate() error = %v, want substring %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestHandlerServesCardSnapshot(t *testing.T) {
+	card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
+	if err != nil {
+		t.Fatalf("BuildServerCard() error = %v", err)
+	}
+	handler := Handler(card)
+	_, before, body := serveServerCard(t, handler, "")
+	card.Description = "Changed."
+	_, after, got := serveServerCard(t, handler, "")
+	if string(got) != string(body) || after.Get("ETag") != before.Get("ETag") {
+		t.Fatalf("handler served a changed card after construction: %s", got)
+	}
+}
+
 func TestBuildServerCardValidation(t *testing.T) {
 	tests := []struct {
 		name string
@@ -75,8 +144,13 @@ func TestBuildServerCardValidation(t *testing.T) {
 		},
 		{
 			name: "missing card name",
-			impl: testImplementation(),
+			impl: &mcp.Implementation{Version: "1.0.0", Description: "desc"},
 			want: "name",
+		},
+		{
+			name: "implementation name not reverse-DNS",
+			impl: &mcp.Implementation{Name: "dice-roller", Version: "1.0.0", Description: "desc"},
+			want: "reverse-DNS",
 		},
 		{
 			name: "missing version",
@@ -462,7 +536,7 @@ func TestHandlerHandlesCORSPreflight(t *testing.T) {
 	}
 	for key, want := range map[string]string{
 		"Access-Control-Allow-Origin":  "*",
-		"Access-Control-Allow-Methods": http.MethodGet,
+		"Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
 		"Access-Control-Allow-Headers": "Content-Type, If-None-Match",
 		"Allow":                        "GET, HEAD, OPTIONS",
 		"ETag":                         "",
@@ -558,7 +632,7 @@ func assertDiscoveryHeaders(t *testing.T, h http.Header) {
 	t.Helper()
 	for key, want := range map[string]string{
 		"Access-Control-Allow-Origin":   "*",
-		"Access-Control-Allow-Methods":  http.MethodGet,
+		"Access-Control-Allow-Methods":  "GET, HEAD, OPTIONS",
 		"Access-Control-Allow-Headers":  "Content-Type, If-None-Match",
 		"Access-Control-Expose-Headers": "ETag",
 		"Cache-Control":                 "public, max-age=3600",
