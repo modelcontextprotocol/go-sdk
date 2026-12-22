@@ -31,7 +31,8 @@ func parseFrontmatter(data []byte) (Frontmatter, error) {
 		return nil, fmt.Errorf("SKILL.md frontmatter has no closing delimiter")
 	}
 	var doc yaml.Node
-	if err := yaml.Unmarshal(normalized[4:4+end], &doc); err != nil {
+	// The newline before the delimiter can be part of a final YAML block scalar.
+	if err := yaml.Unmarshal(normalized[4:4+end+1], &doc); err != nil {
 		return nil, err
 	}
 	preserveTimestampStrings(&doc)
