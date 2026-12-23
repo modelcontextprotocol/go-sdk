@@ -15,8 +15,9 @@
 // Cards are normally public, so they must not contain credentials or private
 // network topology.
 //
-// A typical server builds a card from its MCP implementation metadata and serves
-// it near its Streamable HTTP endpoint:
+// A typical server builds a card from its MCP implementation metadata, serves
+// it next to its Streamable HTTP endpoint with [NewHandler], and lists it in an
+// AI Catalog with [NewCatalogHandler]:
 //
 //	impl := &mcp.Implementation{
 //		Name:        "com.example/dice-roller",
@@ -24,16 +25,23 @@
 //		Description: "Rolls dice for tabletop games.",
 //		Version:     "1.0.0",
 //	}
-//	card, err := servercard.BuildServerCard(impl,
-//		servercard.WithRemotes(servercard.Remote{
-//			Type: servercard.RemoteTypeStreamableHTTP,
-//			URL:  "https://dice.example.com/mcp",
-//		}),
-//	)
+//	card, err := servercard.BuildServerCard(impl)
 //	if err != nil {
 //		// handle error
 //	}
-//	mux.Handle("/mcp/server-card", servercard.Handler(card))
+//	cardHandler, err := servercard.NewHandler(card, "https://dice.example.com/mcp")
+//	if err != nil {
+//		// handle error
+//	}
+//	catalogHandler, err := servercard.NewCatalogHandler([]servercard.CatalogEntry{cardHandler.Entry()}, nil)
+//	if err != nil {
+//		// handle error
+//	}
+//	mux.Handle("/mcp/server-card", cardHandler)
+//	mux.Handle(servercard.CatalogPath, catalogHandler)
+//
+// The endpoint URL passed to [NewHandler] must be the server's public URL. The
+// handlers never derive it from the request's Host header.
 //
 // [Server Card extension]: https://github.com/modelcontextprotocol/ext-server-card
 // [SEP-2127]: https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2127

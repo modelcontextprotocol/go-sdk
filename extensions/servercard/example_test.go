@@ -50,10 +50,9 @@ func ExampleBuildServerCard() {
 
 // !-build
 
-func ExampleMount() {
+func ExampleNewHandler() {
 	card, err := servercard.BuildServerCard(
 		&mcp.Implementation{Name: "com.example/dice-roller", Version: "1.0.0"},
-		servercard.WithName("com.example/dice-roller"),
 		servercard.WithDescription("Rolls dice for tabletop games."),
 	)
 	if err != nil {
@@ -62,27 +61,35 @@ func ExampleMount() {
 
 	// !+serve
 
+	cardHandler, err := servercard.NewHandler(card, "https://dice.example.com/mcp")
+	if err != nil {
+		log.Fatal(err)
+	}
+	catalogHandler, err := servercard.NewCatalogHandler([]servercard.CatalogEntry{cardHandler.Entry()}, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	mux := http.NewServeMux()
-	servercard.Mount(mux, "/mcp/server-card", card)
+	mux.Handle("/mcp/server-card", cardHandler)
+	mux.Handle(servercard.CatalogPath, catalogHandler)
 
 	// !-serve
 
 	req := httptest.NewRequest(http.MethodGet, "https://dice.example.com/mcp/server-card", nil)
-	req.Header.Set("Accept", servercard.MediaType)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
+	fmt.Println(rec.Code, rec.Header().Get("Content-Type"))
 
-	fmt.Println(rec.Code)
-	fmt.Println(rec.Header().Get("Content-Type"))
-	fmt.Println(rec.Header().Get("Cache-Control"))
-	fmt.Println(rec.Header().Get("Access-Control-Allow-Origin"))
-	fmt.Println(rec.Header().Get("ETag") != "")
+	req = httptest.NewRequest(http.MethodGet, "https://dice.example.com"+servercard.CatalogPath, nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	fmt.Println(rec.Code, rec.Header().Get("Content-Type"))
+	fmt.Println(rec.Body.String())
 	// Output:
-	// 200
-	// application/mcp-server-card+json
-	// public, max-age=3600
-	// *
-	// true
+	// 200 application/mcp-server-card+json
+	// 200 application/ai-catalog+json
+	// {"specVersion":"1.0","entries":[{"identifier":"urn:air:example.com:mcp:dice-roller","type":"application/mcp-server-card+json","url":"https://dice.example.com/mcp/server-card"}]}
 }
 
 // !+static

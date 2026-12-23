@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -322,64 +323,116 @@ func validateInput(input Input) error {
 	}
 }
 
-// Handler returns an HTTP handler that serves card as a Server Card discovery
-// document.
-//
-// The card is validated and encoded once, when Handler is called; later changes
-// to card are not served. If card is invalid, the handler answers GET and HEAD
-// with 500 Internal Server Error.
-func Handler(card *ServerCard) http.Handler {
-	var (
-		body    []byte
-		etag    string
-		cardErr = card.Validate()
-	)
-	if cardErr == nil {
-		body, cardErr = json.Marshal(card)
-	}
-	if cardErr == nil {
-		sum := sha256.Sum256(body)
-		etag = `"` + hex.EncodeToString(sum[:]) + `"`
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		setDiscoveryHeaders(w.Header())
-		if r.Method == http.MethodOptions {
-			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if cardErr != nil {
-			w.Header().Set("Cache-Control", "no-store")
-			http.Error(w, cardErr.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", MediaType)
-		w.Header().Set("Cache-Control", "public, max-age=3600")
-		w.Header().Set("ETag", etag)
-		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			_, _ = w.Write(body)
-		}
-	})
+// Handler serves one Server Card. Create it with [NewHandler].
+type Handler struct {
+	doc   document
+	entry CatalogEntry
 }
 
-// Mount registers [Handler] on mux at path. If path is empty, [DefaultPath] is
-// used.
-func Mount(mux *http.ServeMux, path string, card *ServerCard) {
-	if path == "" {
-		path = DefaultPath
+// NewHandler returns a handler that serves card as a Server Card discovery
+// document, for the MCP endpoint at the public URL endpoint.
+//
+// endpoint must be the full public URL of the Streamable HTTP endpoint, such as
+// "https://example.com/mcp". The handler never derives it from the request's
+// Host header. If card lists no remotes, the served card lists endpoint as its
+// only Streamable HTTP remote. Mount the handler at endpoint's path followed by
+// [DefaultPath], where [Handler.Entry] says the card is.
+//
+// NewHandler returns an error if card or endpoint is invalid. The card is
+// validated and encoded once; later changes to card are not served.
+func NewHandler(card *ServerCard, endpoint string) (*Handler, error) {
+	if err := validateEndpoint(endpoint); err != nil {
+		return nil, err
 	}
-	mux.Handle(path, Handler(card))
+	if err := card.Validate(); err != nil {
+		return nil, err
+	}
+	served := *card
+	if len(served.Remotes) == 0 {
+		served.Remotes = []Remote{{Type: RemoteTypeStreamableHTTP, URL: endpoint}}
+	}
+	doc, err := newDocument(&served, MediaType)
+	if err != nil {
+		return nil, err
+	}
+	namespace, name, _ := strings.Cut(card.Name, "/")
+	labels := strings.Split(namespace, ".")
+	slices.Reverse(labels)
+	cardURL, _, _ := strings.Cut(endpoint, "#")
+	cardURL, _, _ = strings.Cut(cardURL, "?")
+	return &Handler{
+		doc: doc,
+		entry: CatalogEntry{
+			Identifier: "urn:air:" + strings.Join(labels, ".") + ":mcp:" + name,
+			Type:       MediaType,
+			URL:        strings.TrimSuffix(cardURL, "/") + DefaultPath,
+		},
+	}, nil
+}
+
+// Entry returns the AI Catalog entry for the card: its "urn:air" identifier,
+// derived from the card name, and the card's URL, which is the endpoint URL
+// without its query or fragment, followed by [DefaultPath].
+func (h *Handler) Entry() CatalogEntry {
+	return h.entry
+}
+
+// ServeHTTP answers GET, HEAD and OPTIONS, and any other method with 405
+// Method Not Allowed. It does not read the request path.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.doc.serveHTTP(w, r)
+}
+
+func validateEndpoint(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || !isAbsoluteURI(endpoint) || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.Contains(endpoint, "{") {
+		return fmt.Errorf("endpoint must be a full http or https URL, such as https://example.com/mcp: %q", endpoint)
+	}
+	if u.User != nil {
+		return fmt.Errorf("endpoint must not contain a username or password")
+	}
+	return nil
+}
+
+type document struct {
+	body      []byte
+	etag      string
+	mediaType string
+}
+
+func newDocument(v any, mediaType string) (document, error) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return document{}, err
+	}
+	sum := sha256.Sum256(body)
+	return document{body: body, etag: `"` + hex.EncodeToString(sum[:]) + `"`, mediaType: mediaType}, nil
+}
+
+func (d document) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	setDiscoveryHeaders(w.Header())
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", d.mediaType)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("ETag", d.etag)
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), d.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(d.body)
+	}
 }
 
 func setDiscoveryHeaders(h http.Header) {

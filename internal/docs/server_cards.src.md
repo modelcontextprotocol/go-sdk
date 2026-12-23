@@ -39,8 +39,9 @@ the recommended location is `<streamable-http-url>/server-card`. For example,
 an endpoint at `https://dice.example.com/mcp` would normally publish its card
 at `https://dice.example.com/mcp/server-card`.
 
-The Go SDK currently builds, validates, and serves Server Cards. It does not
-provide an AI Catalog client or automatically discover card URLs.
+The Go SDK builds, validates, and serves Server Cards and an AI Catalog that
+lists them. It does not yet provide client-side discovery; that will follow
+separately.
 
 ## Card fields
 
@@ -85,27 +86,44 @@ namespaced metadata as needed.
 [`ServerCard.Validate`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/extensions/servercard#ServerCard.Validate)
 again after modifying a card directly.
 
-## Serve a card
+## Serve a card and an AI Catalog
 
 Serve the card on a public route that does not require MCP authentication.
-`Mount` registers the handler on an `http.ServeMux`:
+`NewHandler` takes the card and the full public URL of the MCP endpoint, and
+`NewCatalogHandler` lists the card in an AI Catalog:
 
 %include ../../extensions/servercard/example_test.go serve -
 
-When the MCP transport endpoint is `/mcp`, pass `/mcp/server-card` explicitly.
-Calling `Mount` with an empty path uses `servercard.DefaultPath`
-(`/server-card`) on the mux; it does not infer the transport endpoint.
+The endpoint URL is required. The handlers never derive it from the request's
+`Host` header, which a client controls. If the card lists no remotes, the
+served card lists the endpoint as its only Streamable HTTP remote.
+`NewHandler` returns an error for an invalid card or endpoint, so a bad card
+fails at startup instead of on each request. The card is encoded once; later
+changes to it are not served.
 
-The handler:
+`Handler.Entry` returns the card's catalog entry. Its identifier is
+`urn:air:<reversed namespace>:mcp:<name>`, so `com.example/dice-roller` becomes
+`urn:air:example.com:mcp:dice-roller`. Its URL is the endpoint URL without its
+query or fragment, followed by `/server-card`. Mount the card handler at that
+path, such as `/mcp/server-card` for an endpoint at `/mcp`.
 
-- accepts `GET` and `HEAD`;
-- answers `OPTIONS` preflight requests with `204 No Content`, allowing `GET`
+`NewCatalogHandler` declares `specVersion` `"1.0"` and accepts other entries,
+for example an inline card in `data` or a different artifact type. It returns an
+error if an entry has neither or both of `url` and `data`, an inline Server Card
+is invalid, a URL is not absolute or contains credentials, or two entries share
+an identifier. Mount it at `servercard.CatalogPath`
+(`/.well-known/ai-catalog.json`) for domain-level discovery.
+
+Both handlers:
+
+- accept `GET` and `HEAD`;
+- answer `OPTIONS` preflight requests with `204 No Content`, allowing `GET`
   with `Content-Type` and `If-None-Match` headers;
-- returns `application/mcp-server-card+json`;
-- enables cross-origin reads with `Access-Control-Allow-Origin: *`;
-- sends `Cache-Control: public, max-age=3600`;
-- sends a strong content-derived `ETag` and exposes it to browser clients; and
-- returns `304 Not Modified` when `If-None-Match` matches.
+- return `application/mcp-server-card+json` or `application/ai-catalog+json`;
+- enable cross-origin reads with `Access-Control-Allow-Origin: *`;
+- send `Cache-Control: public, max-age=3600`;
+- send a strong content-derived `ETag` and exposes it to browser clients; and
+- return `304 Not Modified` when `If-None-Match` matches.
 
 The current extension recommends `ETag` and `If-None-Match` support and requires
 the CORS headers needed for browser clients to use them.
@@ -146,8 +164,7 @@ entry, where those values could drift. AI Catalog defines `urn:air:` entry
 identifiers and uses the `mcp` namespace for MCP entries.
 
 Do not publish an MCP-specific catalog at
-`/.well-known/mcp/catalog.json`; the extension removed that format. The Go SDK does not currently define AI Catalog models or
-derive `urn:air:` identifiers.
+`/.well-known/mcp/catalog.json`; the extension removed that format.
 
 ## Security and operations
 

@@ -122,7 +122,7 @@ func TestHandlerServesCardSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildServerCard() error = %v", err)
 	}
-	handler := Handler(card)
+	handler := newTestHandler(t, card)
 	_, before, body := serveServerCard(t, handler, "")
 	card.Description = "Changed."
 	_, after, got := serveServerCard(t, handler, "")
@@ -391,7 +391,7 @@ func TestHandlerServesCardWithDiscoveryHeaders(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodGet, "/server-card", nil)
 	w := httptest.NewRecorder()
-	Handler(card).ServeHTTP(w, r)
+	newTestHandler(t, card).ServeHTTP(w, r)
 	res := w.Result()
 	defer res.Body.Close()
 
@@ -413,7 +413,7 @@ func TestHandlerServesCardWithDiscoveryHeaders(t *testing.T) {
 
 	r = httptest.NewRequest(http.MethodGet, "/server-card", nil)
 	w = httptest.NewRecorder()
-	Handler(card).ServeHTTP(w, r)
+	newTestHandler(t, card).ServeHTTP(w, r)
 	if got := w.Result().Header.Get("ETag"); got != etag {
 		t.Fatalf("second ETag = %q, want stable ETag %q", got, etag)
 	}
@@ -437,7 +437,7 @@ func TestHandlerHandlesIfNoneMatch(t *testing.T) {
 		t.Fatalf("BuildServerCard() error = %v", err)
 	}
 
-	handler := Handler(card)
+	handler := newTestHandler(t, card)
 	status, header, body := serveServerCard(t, handler, "")
 	if status != http.StatusOK {
 		t.Fatalf("initial status = %d, want %d", status, http.StatusOK)
@@ -504,7 +504,7 @@ func TestHandlerServesHeadWithETag(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodHead, "/server-card", nil)
 	w := httptest.NewRecorder()
-	Handler(card).ServeHTTP(w, r)
+	newTestHandler(t, card).ServeHTTP(w, r)
 	res := w.Result()
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -530,7 +530,7 @@ func TestHandlerHandlesCORSPreflight(t *testing.T) {
 	r.Header.Set("Access-Control-Request-Method", http.MethodGet)
 	r.Header.Set("Access-Control-Request-Headers", "content-type, if-none-match")
 	w := httptest.NewRecorder()
-	Handler(card).ServeHTTP(w, r)
+	newTestHandler(t, card).ServeHTTP(w, r)
 	if w.Code != http.StatusNoContent {
 		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
 	}
@@ -550,7 +550,7 @@ func TestHandlerHandlesCORSPreflight(t *testing.T) {
 	}
 }
 
-func TestHandlerDoesNotCacheErrors(t *testing.T) {
+func TestHandlerDoesNotCacheMethodErrors(t *testing.T) {
 	card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
 	if err != nil {
 		t.Fatalf("BuildServerCard() error = %v", err)
@@ -568,18 +568,12 @@ func TestHandlerDoesNotCacheErrors(t *testing.T) {
 			card:       card,
 			wantStatus: http.StatusMethodNotAllowed,
 		},
-		{
-			name:       "invalid card",
-			method:     http.MethodGet,
-			card:       &ServerCard{},
-			wantStatus: http.StatusInternalServerError,
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, "/server-card", nil)
 			w := httptest.NewRecorder()
-			Handler(tt.card).ServeHTTP(w, r)
+			newTestHandler(t, tt.card).ServeHTTP(w, r)
 			if w.Code != tt.wantStatus {
 				t.Fatalf("status = %d, want %d", w.Code, tt.wantStatus)
 			}
@@ -595,20 +589,13 @@ func TestHandlerDoesNotCacheErrors(t *testing.T) {
 	}
 }
 
-func TestMountUsesDefaultPath(t *testing.T) {
-	card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
+func newTestHandler(t *testing.T, card *ServerCard) *Handler {
+	t.Helper()
+	h, err := NewHandler(card, "https://dice.example.com/mcp")
 	if err != nil {
-		t.Fatalf("BuildServerCard() error = %v", err)
+		t.Fatalf("NewHandler() error = %v", err)
 	}
-	mux := http.NewServeMux()
-	Mount(mux, "", card)
-
-	r := httptest.NewRequest(http.MethodGet, DefaultPath, nil)
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, r)
-	if w.Result().StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want %d", w.Result().StatusCode, http.StatusOK)
-	}
+	return h
 }
 
 func serveServerCard(t *testing.T, handler http.Handler, ifNoneMatch string) (int, http.Header, []byte) {
