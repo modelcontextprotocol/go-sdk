@@ -2710,7 +2710,7 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 	contentType := baseMediaType(resp.Header.Get("Content-Type"))
 	switch contentType {
 	case "application/json":
-		go c.handleJSON(requestSummary, resp, forCall)
+		go c.handleJSON(ctx, requestSummary, resp, forCall)
 
 	case "text/event-stream":
 		var forCall *jsonrpc.Request
@@ -2791,15 +2791,23 @@ func protocolVersionFromMessage(msg jsonrpc.Message) string {
 	return v
 }
 
-func (c *streamableClientConn) handleJSON(requestSummary string, resp *http.Response, forCall *jsonrpc.Request) {
+func (c *streamableClientConn) handleJSON(ctx context.Context, requestSummary string, resp *http.Response, forCall *jsonrpc.Request) {
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {
-		c.endCall(forCall, fmt.Errorf("%s: failed to read body: %v", requestSummary, err))
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			// The caller cancelled the request, which already returned ctx.Err().
+			// As in processStream, this does not fail the connection.
+			return
+		}
+		c.endCall(forCall, fmt.Errorf("%s: failed to read body: %w", requestSummary, err))
 		return
 	}
 	msg, err := jsonrpc.DecodeMessage(body)
 	if err != nil {
+		// Not %w: decode errors can carry a JSON-RPC error code (such as
+		// "invalid request"), which would make a client-side decode failure
+		// look like an error response from the server.
 		c.endCall(forCall, fmt.Errorf("%s: failed to decode response: %v", requestSummary, err))
 		return
 	}
