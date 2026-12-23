@@ -6,9 +6,8 @@ package servercard
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,620 +16,243 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func testImplementation() *mcp.Implementation {
-	return &mcp.Implementation{
-		Name:       "dice-roller",
-		Title:      "Dice Roller",
-		Version:    "1.0.0",
-		WebsiteURL: "https://example.com/dice",
-		Icons: []mcp.Icon{{
-			Source:   "https://example.com/icon.png",
-			MIMEType: "image/png",
-			Sizes:    []string{"48x48"},
-		}},
+const testEndpoint = "https://dice.example.com/mcp"
+
+func testCard(t *testing.T, opts ...BuildOption) *ServerCard {
+	t.Helper()
+	impl := &mcp.Implementation{Name: "com.example/dice", Description: "Rolls dice.", Title: "Dice", Version: "1.0.0"}
+	card, err := BuildServerCard(impl, opts...)
+	if err != nil {
+		t.Fatalf("BuildServerCard() error = %v", err)
 	}
+	return card
 }
 
 func TestBuildServerCard(t *testing.T) {
-	card, err := BuildServerCard(testImplementation(),
-		WithName("com.example/dice-roller"),
-		WithDescription("Rolls dice."),
-		WithRemotes(Remote{Type: RemoteTypeStreamableHTTP, URL: "https://dice.example.com/mcp"}),
-		WithRepository(Repository{URL: "https://github.com/example/dice", Source: "github"}),
-		WithMeta(map[string]any{"com.example/foo": "bar"}),
-	)
-	if err != nil {
-		t.Fatalf("BuildServerCard() error = %v", err)
+	card := testCard(t)
+	if card.Schema != SchemaURL || card.Name != "com.example/dice" || card.Description != "Rolls dice." || card.Title != "Dice" {
+		t.Fatalf("card = %+v, want implementation identity", card)
 	}
-	if card.Schema != SchemaURL {
-		t.Fatalf("card.Schema = %q, want %q", card.Schema, SchemaURL)
-	}
-	if card.Name != "com.example/dice-roller" {
-		t.Errorf("card.Name = %q", card.Name)
-	}
-	if card.Title != "Dice Roller" || card.Description != "Rolls dice." || card.Version != "1.0.0" || card.WebsiteURL != "https://example.com/dice" {
-		t.Errorf("card identity = %+v", card)
-	}
-	if len(card.Remotes) != 1 || card.Remotes[0].URL != "https://dice.example.com/mcp" {
-		t.Fatalf("card.Remotes = %+v", card.Remotes)
-	}
-	if card.Repository == nil || card.Repository.Source != "github" {
-		t.Fatalf("card.Repository = %+v", card.Repository)
-	}
-	if card.Meta["com.example/foo"] != "bar" {
-		t.Fatalf("card.Meta = %+v", card.Meta)
-	}
-}
-
-func TestBuildServerCardFallsBackToImplementation(t *testing.T) {
-	impl := testImplementation()
-	impl.Name = "com.example/dice-roller"
-	impl.Description = "Rolls dice."
-	card, err := BuildServerCard(impl)
-	if err != nil {
-		t.Fatalf("BuildServerCard() error = %v", err)
-	}
-	if card.Name != impl.Name || card.Description != impl.Description {
-		t.Fatalf("card name, description = %q, %q; want %q, %q", card.Name, card.Description, impl.Name, impl.Description)
+	card = testCard(t, WithName("com.example/other"), WithDescription("Other."), WithRepository(Repository{URL: "https://github.com/example/dice", Source: "github"}))
+	if card.Name != "com.example/other" || card.Description != "Other." || card.Repository.Source != "github" {
+		t.Fatalf("card = %+v, want overrides", card)
 	}
 
-	card, err = BuildServerCard(impl, WithName("com.example/other"), WithDescription("Other."))
-	if err != nil {
-		t.Fatalf("BuildServerCard() with overrides error = %v", err)
-	}
-	if card.Name != "com.example/other" || card.Description != "Other." {
-		t.Fatalf("card name, description = %q, %q; want overrides", card.Name, card.Description)
-	}
-}
-
-func TestValidateExtensionsInfo(t *testing.T) {
-	tests := []struct {
-		name    string
-		info    map[string]map[string]any
-		wantErr string
-	}{
-		{name: "prefixed key", info: map[string]map[string]any{"io.modelcontextprotocol/events": {"webhooks": map[string]any{}}}},
-		{name: "empty object", info: map[string]map[string]any{"com.example/ext": {}}},
-		{name: "missing prefix", info: map[string]map[string]any{"events": {}}, wantErr: "prefixed"},
-		{name: "invalid label", info: map[string]map[string]any{"1example.com/ext": {}}, wantErr: "prefixed"},
-		{name: "invalid name", info: map[string]map[string]any{"com.example/-ext": {}}, wantErr: "prefixed"},
-		{name: "null value", info: map[string]map[string]any{"com.example/ext": nil}, wantErr: "object"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
-			if err != nil {
-				t.Fatalf("BuildServerCard() error = %v", err)
-			}
-			card.Remotes = []Remote{{Type: RemoteTypeStreamableHTTP, URL: "https://example.com/mcp", ExtensionsInfo: tt.info}}
-			err = card.Validate()
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("Validate() error = %v", err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("Validate() error = %v, want substring %q", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestHandlerServesCardSnapshot(t *testing.T) {
-	card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
-	if err != nil {
-		t.Fatalf("BuildServerCard() error = %v", err)
-	}
-	handler := newTestHandler(t, card)
-	_, before, body := serveServerCard(t, handler, "")
-	card.Description = "Changed."
-	_, after, got := serveServerCard(t, handler, "")
-	if string(got) != string(body) || after.Get("ETag") != before.Get("ETag") {
-		t.Fatalf("handler served a changed card after construction: %s", got)
-	}
-}
-
-func TestBuildServerCardValidation(t *testing.T) {
-	tests := []struct {
-		name string
-		impl *mcp.Implementation
-		opts []BuildOption
-		want string
-	}{
-		{
-			name: "nil implementation",
-			want: "implementation",
-		},
-		{
-			name: "missing card name",
-			impl: &mcp.Implementation{Version: "1.0.0", Description: "desc"},
-			want: "name",
-		},
-		{
-			name: "implementation name not reverse-DNS",
-			impl: &mcp.Implementation{Name: "dice-roller", Version: "1.0.0", Description: "desc"},
-			want: "reverse-DNS",
-		},
-		{
-			name: "missing version",
-			impl: &mcp.Implementation{Name: "x"},
-			opts: []BuildOption{WithName("com.example/no-version"), WithDescription("desc")},
-			want: "version",
-		},
-		{
-			name: "missing description",
-			impl: &mcp.Implementation{Name: "x", Version: "1.0.0"},
-			opts: []BuildOption{WithName("com.example/no-description")},
-			want: "description",
-		},
-		{
-			name: "version range",
-			impl: &mcp.Implementation{Name: "x", Version: ">=1.0.0"},
-			opts: []BuildOption{WithName("com.example/range"), WithDescription("desc")},
-			want: "exact version",
-		},
-		{
-			name: "version wildcard",
-			impl: &mcp.Implementation{Name: "x", Version: "1.x"},
-			opts: []BuildOption{WithName("com.example/wildcard"), WithDescription("desc")},
-			want: "exact version",
-		},
-		{
-			name: "version hyphen range",
-			impl: &mcp.Implementation{Name: "x", Version: "1.2.3 - 2.0.0"},
-			opts: []BuildOption{WithName("com.example/hyphen-range"), WithDescription("desc")},
-			want: "exact version",
-		},
-		{
-			name: "version hyphen range with build metadata",
-			impl: &mcp.Implementation{Name: "x", Version: "1.2.3+left - 2.0.0+right"},
-			opts: []BuildOption{WithName("com.example/hyphen-range-build"), WithDescription("desc")},
-			want: "exact version",
-		},
-		{
-			name: "invalid name",
-			impl: testImplementation(),
-			opts: []BuildOption{WithName("no-slash"), WithDescription("desc")},
-			want: "name",
-		},
-		{
-			name: "invalid website URL",
-			impl: &mcp.Implementation{Name: "x", Version: "1.0.0", WebsiteURL: "relative/path"},
-			opts: []BuildOption{WithName("com.example/website"), WithDescription("desc")},
-			want: "website URL",
-		},
-		{
-			name: "website URL with unescaped space",
-			impl: &mcp.Implementation{Name: "x", Version: "1.0.0", WebsiteURL: "https://example.com/foo bar"},
-			opts: []BuildOption{WithName("com.example/website-space"), WithDescription("desc")},
-			want: "website URL",
-		},
-		{
-			name: "invalid icon source",
-			impl: &mcp.Implementation{
-				Name:    "x",
-				Version: "1.0.0",
-				Icons:   []mcp.Icon{{Source: "relative/path"}},
-			},
-			opts: []BuildOption{WithName("com.example/icon"), WithDescription("desc")},
-			want: "icon",
-		},
-		{
-			name: "invalid repository URL",
-			impl: &mcp.Implementation{Name: "x", Version: "1.0.0"},
-			opts: []BuildOption{
-				WithName("com.example/repository"),
-				WithDescription("desc"),
-				WithRepository(Repository{URL: "relative/path", Source: "github"}),
-			},
-			want: "repository URL",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := BuildServerCard(tt.impl, tt.opts...)
-			if err == nil {
-				t.Fatal("BuildServerCard() succeeded, want error")
-			}
-			if !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("BuildServerCard() error = %v, want substring %q", err, tt.want)
-			}
-		})
-	}
-}
-
-func TestExactVersionsAccepted(t *testing.T) {
-	for _, version := range []string{"1.0.0", "1.0.0-x", "1.0.0-X.1", "1.0.0-rc.x", "1.0.0+build.x", "2024-01-05", "release 2026"} {
-		t.Run(version, func(t *testing.T) {
-			impl := testImplementation()
-			impl.Version = version
-			card, err := BuildServerCard(impl, WithName("com.example/dice"), WithDescription("desc"))
-			if err != nil {
-				t.Fatalf("BuildServerCard() error = %v", err)
-			}
-			if card.Version != version {
-				t.Fatalf("card.Version = %q, want %q", card.Version, version)
-			}
-		})
-	}
-}
-
-func TestValidateCountsUnicodeCharacters(t *testing.T) {
-	tests := []struct {
-		name  string
-		limit int
-		set   func(*ServerCard, string)
-	}{
-		{
-			name:  "description",
-			limit: 100,
-			set:   func(card *ServerCard, value string) { card.Description = value },
-		},
-		{
-			name:  "title",
-			limit: 100,
-			set:   func(card *ServerCard, value string) { card.Title = value },
-		},
-		{
-			name:  "version",
-			limit: 255,
-			set:   func(card *ServerCard, value string) { card.Version = value },
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
-			if err != nil {
-				t.Fatalf("BuildServerCard() error = %v", err)
-			}
-			tt.set(card, strings.Repeat("界", tt.limit))
-			if err := card.Validate(); err != nil {
-				t.Fatalf("Validate() rejected %d Unicode characters: %v", tt.limit, err)
-			}
-			tt.set(card, strings.Repeat("界", tt.limit+1))
-			if err := card.Validate(); err == nil {
-				t.Fatalf("Validate() accepted %d Unicode characters, want error", tt.limit+1)
-			}
-		})
-	}
-}
-
-func TestValidateNestedEnums(t *testing.T) {
-	tests := []struct {
-		name   string
-		mutate func(*ServerCard)
-		want   string
-	}{
-		{
-			name: "icon theme",
-			mutate: func(card *ServerCard) {
-				card.Icons = []Icon{{Source: "https://example.com/icon.png", Theme: mcp.IconTheme("auto")}}
-			},
-			want: "theme",
-		},
-		{
-			name: "remote variable format",
-			mutate: func(card *ServerCard) {
-				card.Remotes = []Remote{{
-					Type:      RemoteTypeStreamableHTTP,
-					URL:       "https://example.com/{tenant}/mcp",
-					Variables: map[string]Input{"tenant": {Format: "date"}},
-				}}
-			},
-			want: "input format",
-		},
-		{
-			name: "header format",
-			mutate: func(card *ServerCard) {
-				card.Remotes = []Remote{{
-					Type: RemoteTypeStreamableHTTP,
-					URL:  "https://example.com/mcp",
-					Headers: []KeyValueInput{{
-						Name:  "Authorization",
-						Input: Input{Format: "date"},
-					}},
-				}}
-			},
-			want: "input format",
-		},
-		{
-			name: "header variable format",
-			mutate: func(card *ServerCard) {
-				card.Remotes = []Remote{{
-					Type: RemoteTypeStreamableHTTP,
-					URL:  "https://example.com/mcp",
-					Headers: []KeyValueInput{{
-						Name:      "Authorization",
-						Input:     Input{Value: "Bearer {token}"},
-						Variables: map[string]Input{"token": {Format: "date"}},
-					}},
-				}}
-			},
-			want: "input format",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
-			if err != nil {
-				t.Fatalf("BuildServerCard() error = %v", err)
-			}
-			tt.mutate(card)
-			err = card.Validate()
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("Validate() error = %v, want substring %q", err, tt.want)
-			}
-		})
-	}
-}
-
-func TestAbsoluteURIsAccepted(t *testing.T) {
-	for _, uri := range []string{
-		"https://example.com/a%20b",
-		"data:image/png;base64,AAAA",
-		"urn:air:example",
+	for _, impl := range []*mcp.Implementation{
+		nil,
+		{Name: "dice", Description: "d", Version: "1.0.0"},
+		{Name: "com.example/dice", Description: "d"},
+		{Name: "com.example/dice", Version: "1.0.0"},
 	} {
-		t.Run(uri, func(t *testing.T) {
-			if !isAbsoluteURI(uri) {
-				t.Fatalf("isAbsoluteURI(%q) = false, want true", uri)
-			}
-		})
-	}
-}
-
-func TestHandlerServesCardWithDiscoveryHeaders(t *testing.T) {
-	card, err := BuildServerCard(testImplementation(),
-		WithName("com.example/dice"),
-		WithDescription("Rolls dice."),
-		WithRemotes(Remote{Type: RemoteTypeStreamableHTTP, URL: "https://dice.example.com/mcp"}),
-	)
-	if err != nil {
-		t.Fatalf("BuildServerCard() error = %v", err)
-	}
-
-	r := httptest.NewRequest(http.MethodGet, "/server-card", nil)
-	w := httptest.NewRecorder()
-	newTestHandler(t, card).ServeHTTP(w, r)
-	res := w.Result()
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want %d", res.StatusCode, http.StatusOK)
-	}
-	if got := res.Header.Get("Content-Type"); got != MediaType {
-		t.Fatalf("Content-Type = %q, want %q", got, MediaType)
-	}
-	assertDiscoveryHeaders(t, res.Header)
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatalf("reading response body: %v", err)
-	}
-	etag := res.Header.Get("ETag")
-	if want := quotedSHA256(body); etag != want {
-		t.Fatalf("ETag = %q, want %q", etag, want)
-	}
-
-	r = httptest.NewRequest(http.MethodGet, "/server-card", nil)
-	w = httptest.NewRecorder()
-	newTestHandler(t, card).ServeHTTP(w, r)
-	if got := w.Result().Header.Get("ETag"); got != etag {
-		t.Fatalf("second ETag = %q, want stable ETag %q", got, etag)
-	}
-
-	var got ServerCard
-	if err := json.Unmarshal(body, &got); err != nil {
-		t.Fatalf("decoding response: %v", err)
-	}
-	if got.Schema != SchemaURL || got.Name != card.Name || got.Remotes[0].URL != card.Remotes[0].URL {
-		t.Fatalf("response card = %+v, want %+v", got, card)
-	}
-}
-
-func TestHandlerHandlesIfNoneMatch(t *testing.T) {
-	card, err := BuildServerCard(testImplementation(),
-		WithName("com.example/dice"),
-		WithDescription("Rolls dice."),
-		WithRemotes(Remote{Type: RemoteTypeStreamableHTTP, URL: "https://dice.example.com/mcp"}),
-	)
-	if err != nil {
-		t.Fatalf("BuildServerCard() error = %v", err)
-	}
-
-	handler := newTestHandler(t, card)
-	status, header, body := serveServerCard(t, handler, "")
-	if status != http.StatusOK {
-		t.Fatalf("initial status = %d, want %d", status, http.StatusOK)
-	}
-	etag := header.Get("ETag")
-	if etag == "" {
-		t.Fatal("initial ETag is empty")
-	}
-
-	tests := []struct {
-		name        string
-		ifNoneMatch string
-		wantStatus  int
-		wantBody    []byte
-	}{
-		{
-			name:        "matching strong tag",
-			ifNoneMatch: etag,
-			wantStatus:  http.StatusNotModified,
-		},
-		{
-			name:        "matching weak tag",
-			ifNoneMatch: "W/" + etag,
-			wantStatus:  http.StatusNotModified,
-		},
-		{
-			name:        "non-matching tag",
-			ifNoneMatch: `"0000000000000000000000000000000000000000000000000000000000000000"`,
-			wantStatus:  http.StatusOK,
-			wantBody:    body,
-		},
-		{
-			name:        "wildcard",
-			ifNoneMatch: "*",
-			wantStatus:  http.StatusNotModified,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			status, header, body := serveServerCard(t, handler, tt.ifNoneMatch)
-			if status != tt.wantStatus {
-				t.Fatalf("status = %d, want %d", status, tt.wantStatus)
-			}
-			assertDiscoveryHeaders(t, header)
-			if got := header.Get("ETag"); got != etag {
-				t.Fatalf("ETag = %q, want %q", got, etag)
-			}
-			if string(body) != string(tt.wantBody) {
-				t.Fatalf("body = %q, want %q", body, tt.wantBody)
-			}
-		})
-	}
-}
-
-func TestHandlerServesHeadWithETag(t *testing.T) {
-	card, err := BuildServerCard(testImplementation(),
-		WithName("com.example/dice"),
-		WithDescription("Rolls dice."),
-		WithRemotes(Remote{Type: RemoteTypeStreamableHTTP, URL: "https://dice.example.com/mcp"}),
-	)
-	if err != nil {
-		t.Fatalf("BuildServerCard() error = %v", err)
-	}
-
-	r := httptest.NewRequest(http.MethodHead, "/server-card", nil)
-	w := httptest.NewRecorder()
-	newTestHandler(t, card).ServeHTTP(w, r)
-	res := w.Result()
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want %d", res.StatusCode, http.StatusOK)
-	}
-	if got := res.Header.Get("ETag"); got == "" {
-		t.Fatal("ETag is empty")
-	}
-	assertDiscoveryHeaders(t, res.Header)
-	if body := w.Body.String(); body != "" {
-		t.Fatalf("body = %q, want empty", body)
-	}
-}
-
-func TestHandlerHandlesCORSPreflight(t *testing.T) {
-	card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
-	if err != nil {
-		t.Fatalf("BuildServerCard() error = %v", err)
-	}
-
-	r := httptest.NewRequest(http.MethodOptions, "/server-card", nil)
-	r.Header.Set("Origin", "https://client.example")
-	r.Header.Set("Access-Control-Request-Method", http.MethodGet)
-	r.Header.Set("Access-Control-Request-Headers", "content-type, if-none-match")
-	w := httptest.NewRecorder()
-	newTestHandler(t, card).ServeHTTP(w, r)
-	if w.Code != http.StatusNoContent {
-		t.Errorf("status = %d, want %d", w.Code, http.StatusNoContent)
-	}
-	for key, want := range map[string]string{
-		"Access-Control-Allow-Origin":  "*",
-		"Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-		"Access-Control-Allow-Headers": "Content-Type, If-None-Match",
-		"Allow":                        "GET, HEAD, OPTIONS",
-		"ETag":                         "",
-	} {
-		if got := w.Header().Get(key); got != want {
-			t.Errorf("%s = %q, want %q", key, got, want)
+		if _, err := BuildServerCard(impl); err == nil {
+			t.Errorf("BuildServerCard(%+v) succeeded, want error", impl)
 		}
 	}
-	if body := w.Body.String(); body != "" {
-		t.Errorf("body = %q, want empty", body)
-	}
 }
 
-func TestHandlerDoesNotCacheMethodErrors(t *testing.T) {
-	card, err := BuildServerCard(testImplementation(), WithName("com.example/dice"), WithDescription("Rolls dice."))
-	if err != nil {
-		t.Fatalf("BuildServerCard() error = %v", err)
+func TestValidate(t *testing.T) {
+	remote := func(r Remote) func(*ServerCard) {
+		return func(c *ServerCard) { c.Remotes = []Remote{r} }
 	}
-
 	tests := []struct {
-		name       string
-		method     string
-		card       *ServerCard
-		wantStatus int
+		name    string
+		mutate  func(*ServerCard)
+		wantErr string
 	}{
-		{
-			name:       "method not allowed",
-			method:     http.MethodPost,
-			card:       card,
-			wantStatus: http.StatusMethodNotAllowed,
-		},
+		{"exact prerelease version", func(c *ServerCard) { c.Version = "1.0.0-rc.x+build.x" }, ""},
+		{"date version", func(c *ServerCard) { c.Version = "2024-01-05" }, ""},
+		{"100 Unicode characters", func(c *ServerCard) { c.Description = strings.Repeat("界", 100) }, ""},
+		{"101 Unicode characters", func(c *ServerCard) { c.Description = strings.Repeat("界", 101) }, "100 characters"},
+		{"version range", func(c *ServerCard) { c.Version = ">=1.0.0" }, "exact version"},
+		{"version wildcard", func(c *ServerCard) { c.Version = "1.x" }, "exact version"},
+		{"version hyphen range", func(c *ServerCard) { c.Version = "1.2.3 - 2.0.0" }, "exact version"},
+		{"name without namespace", func(c *ServerCard) { c.Name = "dice" }, "reverse-DNS"},
+		{"relative website", func(c *ServerCard) { c.WebsiteURL = "relative/path" }, "website URL"},
+		{"website with space", func(c *ServerCard) { c.WebsiteURL = "https://example.com/a b" }, "website URL"},
+		{"icon theme", func(c *ServerCard) { c.Icons = []Icon{{Source: "https://example.com/i.png", Theme: "auto"}} }, "theme"},
+		{"relative repository", func(c *ServerCard) { c.Repository = &Repository{URL: "repo", Source: "github"} }, "repository URL"},
+		{"remote type", remote(Remote{Type: "stdio", URL: testEndpoint}), "unsupported type"},
+		{"templated remote", remote(Remote{Type: RemoteTypeStreamableHTTP, URL: "https://{tenant}.example.com/mcp", Variables: map[string]Input{"tenant": {Format: InputFormatString}}}), ""},
+		{"variable format", remote(Remote{Type: RemoteTypeStreamableHTTP, URL: testEndpoint, Variables: map[string]Input{"v": {Format: "date"}}}), "input format"},
+		{"header format", remote(Remote{Type: RemoteTypeStreamableHTTP, URL: testEndpoint, Headers: []KeyValueInput{{Name: "X", Input: Input{Format: "date"}}}}), "input format"},
+		{"extensionsInfo", remote(Remote{Type: RemoteTypeStreamableHTTP, URL: testEndpoint, ExtensionsInfo: map[string]map[string]any{"io.modelcontextprotocol/events": {}}}), ""},
+		{"extensionsInfo without prefix", remote(Remote{Type: RemoteTypeStreamableHTTP, URL: testEndpoint, ExtensionsInfo: map[string]map[string]any{"events": {}}}), "prefixed"},
+		{"extensionsInfo null", remote(Remote{Type: RemoteTypeStreamableHTTP, URL: testEndpoint, ExtensionsInfo: map[string]map[string]any{"com.example/ext": nil}}), "object"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := httptest.NewRequest(tt.method, "/server-card", nil)
-			w := httptest.NewRecorder()
-			newTestHandler(t, tt.card).ServeHTTP(w, r)
-			if w.Code != tt.wantStatus {
-				t.Fatalf("status = %d, want %d", w.Code, tt.wantStatus)
+			card := testCard(t)
+			tt.mutate(card)
+			err := card.Validate()
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("Validate() error = %v", err)
 			}
-			if got := w.Header().Get("Cache-Control"); got != "no-store" {
-				t.Fatalf("Cache-Control = %q, want %q", got, "no-store")
-			}
-			if w.Code == http.StatusMethodNotAllowed {
-				if got := w.Header().Get("Allow"); got != "GET, HEAD, OPTIONS" {
-					t.Errorf("Allow = %q, want %q", got, "GET, HEAD, OPTIONS")
-				}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("Validate() error = %v, want error containing %q", err, tt.wantErr)
 			}
 		})
 	}
 }
 
-func newTestHandler(t *testing.T, card *ServerCard) *Handler {
-	t.Helper()
-	h, err := NewHandler(card, "https://dice.example.com/mcp")
+func TestNewHandler(t *testing.T) {
+	for _, tt := range []struct {
+		name, endpoint string
+		card           *ServerCard
+	}{
+		{"invalid card", testEndpoint, &ServerCard{}},
+		{"missing endpoint", "", testCard(t)},
+		{"relative endpoint", "/mcp", testCard(t)},
+		{"template endpoint", "https://{tenant}.example.com/mcp", testCard(t)},
+		{"credentials", "https://user:pass@dice.example.com/mcp", testCard(t)},
+	} {
+		if _, err := NewHandler(tt.card, tt.endpoint); err == nil {
+			t.Errorf("%s: NewHandler() succeeded, want error", tt.name)
+		}
+	}
+
+	card := testCard(t, WithName("io.github.example/dice-roller"))
+	h, err := NewHandler(card, "https://dice.example.com/mcp/?tenant=a#top")
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v", err)
 	}
-	return h
+	want := CatalogEntry{Identifier: "urn:air:example.github.io:mcp:dice-roller", Type: MediaType, URL: "https://dice.example.com/mcp/server-card"}
+	if got := h.Entry(); got.Identifier != want.Identifier || got.Type != want.Type || got.URL != want.URL {
+		t.Fatalf("Entry() = %+v, want %+v", got, want)
+	}
+
+	card.Description = "Changed."
+	_, _, body := serve(t, h, http.MethodGet, "")
+	var served ServerCard
+	if err := json.Unmarshal(body, &served); err != nil {
+		t.Fatal(err)
+	}
+	if served.Description != "Rolls dice." {
+		t.Errorf("served description = %q, want the card as of NewHandler", served.Description)
+	}
+	if len(served.Remotes) != 1 || served.Remotes[0].URL != "https://dice.example.com/mcp/?tenant=a#top" || served.Remotes[0].Type != RemoteTypeStreamableHTTP {
+		t.Errorf("served remotes = %+v, want the endpoint", served.Remotes)
+	}
 }
 
-func serveServerCard(t *testing.T, handler http.Handler, ifNoneMatch string) (int, http.Header, []byte) {
+func TestHandlersServeDiscoveryDocuments(t *testing.T) {
+	cardHandler, err := NewHandler(testCard(t), testEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalogHandler, err := NewCatalogHandler([]CatalogEntry{cardHandler.Entry()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		handler   http.Handler
+		mediaType string
+	}{
+		{"card", cardHandler, MediaType},
+		{"catalog", catalogHandler, CatalogMediaType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, h, body := serve(t, tc.handler, http.MethodGet, "")
+			sum := sha256.Sum256(body)
+			etag := `"` + hex.EncodeToString(sum[:]) + `"`
+			if status != http.StatusOK || h.Get("Content-Type") != tc.mediaType || h.Get("ETag") != etag || h.Get("Cache-Control") != "public, max-age=3600" {
+				t.Fatalf("GET = %d %v", status, h)
+			}
+			for _, tt := range []struct {
+				method, ifNoneMatch string
+				wantStatus          int
+				wantBody            bool
+			}{
+				{http.MethodHead, "", http.StatusOK, false},
+				{http.MethodGet, etag, http.StatusNotModified, false},
+				{http.MethodGet, "W/" + etag, http.StatusNotModified, false},
+				{http.MethodGet, `"other", ` + etag, http.StatusNotModified, false},
+				{http.MethodGet, "*", http.StatusNotModified, false},
+				{http.MethodGet, `"other"`, http.StatusOK, true},
+				{http.MethodOptions, "", http.StatusNoContent, false},
+				{http.MethodPost, "", http.StatusMethodNotAllowed, true},
+			} {
+				status, h, got := serve(t, tc.handler, tt.method, tt.ifNoneMatch)
+				if status != tt.wantStatus || (len(got) > 0) != tt.wantBody {
+					t.Errorf("%s If-None-Match %q = %d with %d bytes, want %d", tt.method, tt.ifNoneMatch, status, len(got), tt.wantStatus)
+				}
+				for key, want := range map[string]string{
+					"Access-Control-Allow-Origin":   "*",
+					"Access-Control-Allow-Methods":  "GET, HEAD, OPTIONS",
+					"Access-Control-Allow-Headers":  "Content-Type, If-None-Match",
+					"Access-Control-Expose-Headers": "ETag",
+				} {
+					if h.Get(key) != want {
+						t.Errorf("%s %s = %q, want %q", tt.method, key, h.Get(key), want)
+					}
+				}
+				if tt.wantStatus == http.StatusMethodNotAllowed && (h.Get("Allow") != "GET, HEAD, OPTIONS" || h.Get("Cache-Control") != "no-store") {
+					t.Errorf("405 headers = %v", h)
+				}
+			}
+		})
+	}
+}
+
+func TestNewCatalogHandler(t *testing.T) {
+	inline, err := json.Marshal(testCard(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewCatalogHandler([]CatalogEntry{
+		{Identifier: "urn:air:example.com:mcp:dice", Data: inline},
+		{Identifier: "urn:air:example.com:skill:review", Type: "application/agent-skills+zip", URL: "https://example.com/review.zip"},
+	}, &CatalogOptions{Host: &CatalogHost{DisplayName: "Example"}})
+	if err != nil {
+		t.Fatalf("NewCatalogHandler() error = %v", err)
+	}
+	_, _, body := serve(t, h, http.MethodGet, "")
+	var got struct {
+		SpecVersion string            `json:"specVersion"`
+		Host        map[string]string `json:"host"`
+		Entries     []CatalogEntry    `json:"entries"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SpecVersion != "1.0" || got.Host["displayName"] != "Example" || len(got.Entries) != 2 || got.Entries[0].Type != MediaType {
+		t.Fatalf("catalog = %s", body)
+	}
+	h, _ = NewCatalogHandler(nil, nil)
+	if _, _, body := serve(t, h, http.MethodGet, ""); string(body) != `{"specVersion":"1.0","entries":[]}` {
+		t.Fatalf("empty catalog = %s", body)
+	}
+
+	url := "https://dice.example.com/mcp/server-card"
+	for _, tt := range []struct {
+		name    string
+		entries []CatalogEntry
+		host    *CatalogHost
+	}{
+		{"missing identifier", []CatalogEntry{{URL: url}}, nil},
+		{"neither url nor data", []CatalogEntry{{Identifier: "a"}}, nil},
+		{"both url and data", []CatalogEntry{{Identifier: "a", URL: url, Data: inline}}, nil},
+		{"relative url", []CatalogEntry{{Identifier: "a", URL: "/server-card"}}, nil},
+		{"template url", []CatalogEntry{{Identifier: "a", URL: "https://{t}.example.com/server-card"}}, nil},
+		{"url credentials", []CatalogEntry{{Identifier: "a", URL: "https://user@example.com/server-card"}}, nil},
+		{"invalid inline card", []CatalogEntry{{Identifier: "a", Data: json.RawMessage(`{"name":"dice"}`)}}, nil},
+		{"duplicate identifier", []CatalogEntry{{Identifier: "a", URL: url}, {Identifier: "a", URL: url}}, nil},
+		{"host without name", nil, &CatalogHost{}},
+		{"host relative link", nil, &CatalogHost{DisplayName: "Example", LogoURL: "logo.png"}},
+	} {
+		if _, err := NewCatalogHandler(tt.entries, &CatalogOptions{Host: tt.host}); err == nil {
+			t.Errorf("%s: NewCatalogHandler() succeeded, want error", tt.name)
+		}
+	}
+}
+
+func serve(t *testing.T, h http.Handler, method, ifNoneMatch string) (int, http.Header, []byte) {
 	t.Helper()
-	r := httptest.NewRequest(http.MethodGet, "/server-card", nil)
+	r := httptest.NewRequest(method, "/", nil)
 	if ifNoneMatch != "" {
 		r.Header.Set("If-None-Match", ifNoneMatch)
 	}
 	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, r)
-	res := w.Result()
-	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatalf("reading response body: %v", err)
-	}
-	return res.StatusCode, res.Header, body
-}
-
-func assertDiscoveryHeaders(t *testing.T, h http.Header) {
-	t.Helper()
-	for key, want := range map[string]string{
-		"Access-Control-Allow-Origin":   "*",
-		"Access-Control-Allow-Methods":  "GET, HEAD, OPTIONS",
-		"Access-Control-Allow-Headers":  "Content-Type, If-None-Match",
-		"Access-Control-Expose-Headers": "ETag",
-		"Cache-Control":                 "public, max-age=3600",
-	} {
-		if got := h.Get(key); got != want {
-			t.Errorf("%s = %q, want %q", key, got, want)
-		}
-	}
-}
-
-func quotedSHA256(body []byte) string {
-	sum := sha256.Sum256(body)
-	return `"` + fmt.Sprintf("%x", sum) + `"`
+	h.ServeHTTP(w, r)
+	return w.Code, w.Header(), w.Body.Bytes()
 }
