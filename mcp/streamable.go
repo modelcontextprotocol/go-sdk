@@ -2624,6 +2624,14 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
 
+		if jreq, ok := msg.(*jsonrpc.Request); ok {
+			if language, present := requestLanguage(jreq); present {
+				if !canMirrorLanguage(language) {
+					return nil, nil, fmt.Errorf("%s: %w: acceptLanguage metadata cannot be mirrored exactly", requestSummary, jsonrpc2.ErrRejected)
+				}
+				req.Header.Set(acceptLanguageHeader, language)
+			}
+		}
 		if err := c.setMCPHeaders(req, msg); err != nil {
 			// Failure to set headers means that the request was not sent.
 			// Wrap with ErrRejected so the jsonrpc2 connection doesn't set writeErr
@@ -2831,6 +2839,10 @@ func (c *streamableClientConn) handleJSON(requestSummary string, resp *http.Resp
 		c.endCall(forCall, fmt.Errorf("%s: failed to decode response: %v", requestSummary, err))
 		return
 	}
+	if err := checkResponseLanguage(resp.Header, msg); err != nil {
+		c.endCall(forCall, fmt.Errorf("%s: %w", requestSummary, err))
+		return
+	}
 	select {
 	case c.incoming <- msg:
 	case <-c.done:
@@ -2924,6 +2936,9 @@ func (c *streamableClientConn) checkResponse(ctx context.Context, requestSummary
 		body, _ := io.ReadAll(resp.Body)
 		msg, _ := jsonrpc.DecodeMessage(body)
 		if response, ok := msg.(*jsonrpc.Response); ok && response.Error != nil {
+			if err := checkResponseLanguage(resp.Header, msg); err != nil {
+				return fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, err)
+			}
 			return fmt.Errorf("%s: %w: %w: %v", requestSummary, response.Error, jsonrpc2.ErrRejected, http.StatusText(resp.StatusCode))
 		}
 	}
@@ -2994,6 +3009,10 @@ func (c *streamableClientConn) processStream(ctx context.Context, requestSummary
 		msg, err := jsonrpc.DecodeMessage(evt.Data)
 		if err != nil {
 			c.endCall(forCall, fmt.Errorf("%s: failed to decode event: %v", requestSummary, err))
+			return "", 0, true
+		}
+		if err := checkResponseLanguage(resp.Header, msg); err != nil {
+			c.endCall(forCall, fmt.Errorf("%s: %w", requestSummary, err))
 			return "", 0, true
 		}
 

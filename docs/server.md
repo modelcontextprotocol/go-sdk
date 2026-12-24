@@ -1027,8 +1027,11 @@ into the `Server`: adding or removing a feature, or ranging over
 
 The draft [SEP-2792](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2792)
 lets clients set `mcp.MetaKeyAcceptLanguage` in request params' `Meta` map,
-for example `"fr-CA, fr;q=0.8"`. Over Streamable HTTP, the server requires an
-`Accept-Language` header, when present, to match the metadata exactly.
+for example `"fr-CA, fr;q=0.8"`. The Streamable HTTP client mirrors the
+metadata into `Accept-Language`, and the server requires a present header to
+match it exactly; other transports use metadata alone. Clients
+read the language of a result with `mcp.ContentLanguage(result)`, which
+returns the empty string when the report is absent or malformed.
 
 On the server, use `mcp.AcceptLanguage(req)` in a handler or receiving
 middleware and pass it to `mcp.NegotiateLanguage` with the supported languages

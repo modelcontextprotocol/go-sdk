@@ -56,6 +56,28 @@ func SetContentLanguage(value interface {
 	meta[MetaKeyContentLanguage] = language
 }
 
+// ContentLanguage returns the language reported in value's metadata, or the
+// empty string if it is absent or is not a well-formed list of BCP 47 language
+// tags. A malformed report does not identify a language.
+//
+// Experimental: this API implements draft SEP-2792 and may change.
+func ContentLanguage(value interface{ GetMeta() map[string]any }) string {
+	language, _ := value.GetMeta()[MetaKeyContentLanguage].(string)
+	if language == "" {
+		return ""
+	}
+	for tag := range strings.SplitSeq(language, ",") {
+		if !languageTag.MatchString(strings.Trim(tag, " \t")) {
+			return ""
+		}
+	}
+	return language
+}
+
+// languageTag approximates the BCP 47 well-formedness grammar: a primary
+// language or private-use or grandfathered prefix, then alphanumeric subtags.
+var languageTag = regexp.MustCompile(`^(?:[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*|[xXiI](?:-[A-Za-z0-9]{1,8})+)$`)
+
 // NegotiateLanguage selects a supported language using weighted, case-insensitive
 // language lookup. It returns defaultLanguage when preference is absent,
 // malformed, or has no supported match. For equally preferred languages, it

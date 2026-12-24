@@ -628,14 +628,20 @@ func (cs *ClientSession) Wait() error {
 func (cs *ClientSession) lookupTool(name string) *Tool {
 	cs.toolsCache.mu.Lock()
 	defer cs.toolsCache.mu.Unlock()
+	var latest *cacheEntry[*ListToolsResult]
+	var tool *Tool
 	for _, entry := range cs.toolsCache.cachedValues {
+		if latest != nil && !entry.receivedAt.After(latest.receivedAt) {
+			continue
+		}
 		for _, t := range entry.result.Tools {
 			if t.Name == name {
-				return t
+				latest, tool = entry, t
+				break
 			}
 		}
 	}
-	return nil
+	return tool
 }
 
 // startKeepalive starts the keepalive mechanism for this client session.
@@ -1218,8 +1224,10 @@ func (cs *ClientSession) Ping(ctx context.Context, params *PingParams) error {
 // Results may be served from a client-side TTL cache populated by previous
 // calls; see SEP-2549.
 func (cs *ClientSession) ListPrompts(ctx context.Context, params *ListPromptsParams) (*ListPromptsResult, error) {
+	var key methodCacheKey
 	if cs.usesNewProtocol() {
-		if result, ok := cachedListResult(&cs.promptsCache, params); ok {
+		key = listCacheKey(params)
+		if result, ok := cs.promptsCache.get(key); ok {
 			return result, nil
 		}
 		params = injectRequestMeta(cs, params)
@@ -1229,7 +1237,7 @@ func (cs *ClientSession) ListPrompts(ctx context.Context, params *ListPromptsPar
 		return nil, err
 	}
 	if cs.usesNewProtocol() {
-		cs.promptsCache.putCacheable(params.Cursor, result)
+		cs.promptsCache.putCacheable(key, result)
 	}
 	return result, nil
 }
@@ -1244,8 +1252,10 @@ func (cs *ClientSession) GetPrompt(ctx context.Context, params *GetPromptParams)
 
 // ListTools lists tools that are currently available on the server.
 func (cs *ClientSession) ListTools(ctx context.Context, params *ListToolsParams) (*ListToolsResult, error) {
+	var key methodCacheKey
 	if cs.usesNewProtocol() {
-		if result, ok := cachedListResult(&cs.toolsCache, params); ok {
+		key = listCacheKey(params)
+		if result, ok := cs.toolsCache.get(key); ok {
 			return result, nil
 		}
 		params = injectRequestMeta(cs, params)
@@ -1256,7 +1266,7 @@ func (cs *ClientSession) ListTools(ctx context.Context, params *ListToolsParams)
 	}
 	result.Tools = filterValidTools(cs.client.opts.Logger, result.Tools)
 	if cs.usesNewProtocol() {
-		cs.toolsCache.put(params.Cursor, result)
+		cs.toolsCache.put(key, result)
 	}
 	return result, nil
 }
@@ -1357,8 +1367,10 @@ func (cs *ClientSession) SetLoggingLevel(ctx context.Context, params *SetLogging
 
 // ListResources lists the resources that are currently available on the server.
 func (cs *ClientSession) ListResources(ctx context.Context, params *ListResourcesParams) (*ListResourcesResult, error) {
+	var key methodCacheKey
 	if cs.usesNewProtocol() {
-		if result, ok := cachedListResult(&cs.resourcesCache, params); ok {
+		key = listCacheKey(params)
+		if result, ok := cs.resourcesCache.get(key); ok {
 			return result, nil
 		}
 		params = injectRequestMeta(cs, params)
@@ -1368,15 +1380,17 @@ func (cs *ClientSession) ListResources(ctx context.Context, params *ListResource
 		return nil, err
 	}
 	if cs.usesNewProtocol() {
-		cs.resourcesCache.putCacheable(params.Cursor, result)
+		cs.resourcesCache.putCacheable(key, result)
 	}
 	return result, nil
 }
 
 // ListResourceTemplates lists the resource templates that are currently available on the server.
 func (cs *ClientSession) ListResourceTemplates(ctx context.Context, params *ListResourceTemplatesParams) (*ListResourceTemplatesResult, error) {
+	var key methodCacheKey
 	if cs.usesNewProtocol() {
-		if result, ok := cachedListResult(&cs.resourceTemplatesCache, params); ok {
+		key = listCacheKey(params)
+		if result, ok := cs.resourceTemplatesCache.get(key); ok {
 			return result, nil
 		}
 		params = injectRequestMeta(cs, params)
@@ -1386,25 +1400,27 @@ func (cs *ClientSession) ListResourceTemplates(ctx context.Context, params *List
 		return nil, err
 	}
 	if cs.usesNewProtocol() {
-		cs.resourceTemplatesCache.putCacheable(params.Cursor, result)
+		cs.resourceTemplatesCache.putCacheable(key, result)
 	}
 	return result, nil
 }
 
 // ReadResource asks the server to read a resource and return its contents.
 func (cs *ClientSession) ReadResource(ctx context.Context, params *ReadResourceParams) (*ReadResourceResult, error) {
-	// The cache is keyed by URI alone. A request that carries input responses
-	// or request state is a multi round-trip retry whose result depends on
+	// A request that carries input responses or request state is a
+	// multi round-trip retry whose result depends on
 	// those inputs, so the caching specification keeps it out of the cache in
 	// both directions: it is not served from the cache and its result is not
 	// stored (2026-07-28, Caching, "Cache Key").
 	useCache := cs.usesNewProtocol() && !isMultiRoundTripRetry(params)
+	var key methodCacheKey
 	if useCache {
 		var uri string
 		if params != nil {
 			uri = params.URI
 		}
-		if result, ok := cs.readResourceCache.get(uri); ok {
+		key = cacheKey(uri, params)
+		if result, ok := cs.readResourceCache.get(key); ok {
 			return result, nil
 		}
 	}
@@ -1419,7 +1435,7 @@ func (cs *ClientSession) ReadResource(ctx context.Context, params *ReadResourceP
 	// reason, and an input-required result is an interim one that the
 	// specification declares not cacheable.
 	if useCache && !result.retried && !result.NeedsInput() {
-		cs.readResourceCache.putCacheable(params.URI, result)
+		cs.readResourceCache.putCacheable(key, result)
 	}
 	return result, nil
 }
@@ -1604,7 +1620,7 @@ func (c *Client) callResourceChangedHandler(ctx context.Context, req *ResourceLi
 
 func (c *Client) callResourceUpdatedHandler(ctx context.Context, req *ResourceUpdatedNotificationRequest) (Result, error) {
 	if cs, ok := req.GetSession().(*ClientSession); ok && req.Params != nil {
-		cs.readResourceCache.invalidateKey(req.Params.URI)
+		cs.readResourceCache.invalidateTarget(req.Params.URI)
 	}
 	if h := c.opts.ResourceUpdatedHandler; h != nil {
 		h(ctx, req)
