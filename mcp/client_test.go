@@ -545,7 +545,7 @@ func TestLookupTool(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := &ClientSession{}
 			for _, p := range tc.pages {
-				cs.toolsCache.put(p.cursor, &ListToolsResult{
+				cs.toolsCache.put(methodCacheKey{target: p.cursor}, &ListToolsResult{
 					Cacheable: Cacheable{TTLMs: 60_000},
 					Tools:     p.tools,
 				})
@@ -562,7 +562,12 @@ func TestLookupTool(t *testing.T) {
 func cachedKeys[R CacheableResult](mc *methodCache[R]) []string {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
-	return slices.Sorted(maps.Keys(mc.cachedValues))
+	keys := make([]string, 0, len(mc.cachedValues))
+	for key := range mc.cachedValues {
+		keys = append(keys, key.target)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // TestClientCachesOnlyCacheableResults verifies that the client keeps only the
@@ -643,19 +648,19 @@ func TestToolsCacheLimit(t *testing.T) {
 		var cs ClientSession
 		for i := range maxCacheEntries {
 			name := fmt.Sprintf("tool%d", i)
-			cs.toolsCache.put(name, &ListToolsResult{
+			cs.toolsCache.put(methodCacheKey{target: name}, &ListToolsResult{
 				Cacheable: Cacheable{TTLMs: 1},
 				Tools:     []*Tool{{Name: name}},
 			})
 			time.Sleep(time.Millisecond)
 		}
 
-		cs.toolsCache.put("tool1", &ListToolsResult{Tools: []*Tool{{Name: "updated"}}})
+		cs.toolsCache.put(methodCacheKey{target: "tool1"}, &ListToolsResult{Tools: []*Tool{{Name: "updated"}}})
 		if got := len(cs.toolsCache.cachedValues); got != maxCacheEntries {
 			t.Errorf("cache holds %d entries after replacing a page, want %d", got, maxCacheEntries)
 		}
 
-		cs.toolsCache.put("new", &ListToolsResult{Tools: []*Tool{{Name: "new"}}})
+		cs.toolsCache.put(methodCacheKey{target: "new"}, &ListToolsResult{Tools: []*Tool{{Name: "new"}}})
 		if got := len(cs.toolsCache.cachedValues); got != maxCacheEntries {
 			t.Errorf("cache holds %d entries after adding a page, want %d", got, maxCacheEntries)
 		}
@@ -677,8 +682,9 @@ func TestMethodCachePutCacheable(t *testing.T) {
 
 	t.Run("uncacheable result removes a cached one", func(t *testing.T) {
 		var mc methodCache[*ReadResourceResult]
-		mc.putCacheable("test://a", result(60_000))
-		mc.putCacheable("test://a", result(0))
+		key := methodCacheKey{target: "test://a"}
+		mc.putCacheable(key, result(60_000))
+		mc.putCacheable(key, result(0))
 		if got := len(mc.cachedValues); got != 0 {
 			t.Errorf("cache holds %d entries after an uncacheable result, want 0", got)
 		}
@@ -688,10 +694,10 @@ func TestMethodCachePutCacheable(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var mc methodCache[*ReadResourceResult]
 			for i := range maxCacheEntries {
-				mc.putCacheable(fmt.Sprintf("test://%d", i), result(1000))
+				mc.putCacheable(methodCacheKey{target: fmt.Sprintf("test://%d", i)}, result(1000))
 			}
 			time.Sleep(2 * time.Second)
-			mc.putCacheable("test://new", result(60_000))
+			mc.putCacheable(methodCacheKey{target: "test://new"}, result(60_000))
 			if diff := cmp.Diff([]string{"test://new"}, cachedKeys(&mc)); diff != "" {
 				t.Errorf("cached keys mismatch (-want +got):\n%s", diff)
 			}
@@ -702,14 +708,14 @@ func TestMethodCachePutCacheable(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var mc methodCache[*ReadResourceResult]
 			for i := range maxCacheEntries {
-				mc.putCacheable(fmt.Sprintf("test://%d", i), result(60_000))
+				mc.putCacheable(methodCacheKey{target: fmt.Sprintf("test://%d", i)}, result(60_000))
 				time.Sleep(time.Millisecond)
 			}
-			mc.putCacheable("test://new", result(60_000))
+			mc.putCacheable(methodCacheKey{target: "test://new"}, result(60_000))
 			if got := len(mc.cachedValues); got != maxCacheEntries {
 				t.Errorf("cache holds %d entries, want %d", got, maxCacheEntries)
 			}
-			if _, ok := mc.cachedValues["test://0"]; ok {
+			if _, ok := mc.cachedValues[methodCacheKey{target: "test://0"}]; ok {
 				t.Error("cache kept the oldest entry")
 			}
 		})
@@ -718,9 +724,9 @@ func TestMethodCachePutCacheable(t *testing.T) {
 	t.Run("full cache keeps its entries when one is replaced", func(t *testing.T) {
 		var mc methodCache[*ReadResourceResult]
 		for i := range maxCacheEntries {
-			mc.putCacheable(fmt.Sprintf("test://%d", i), result(60_000))
+			mc.putCacheable(methodCacheKey{target: fmt.Sprintf("test://%d", i)}, result(60_000))
 		}
-		mc.putCacheable("test://1", result(60_000))
+		mc.putCacheable(methodCacheKey{target: "test://1"}, result(60_000))
 		if got := len(mc.cachedValues); got != maxCacheEntries {
 			t.Errorf("cache holds %d entries, want %d", got, maxCacheEntries)
 		}

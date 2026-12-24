@@ -13,6 +13,7 @@
 	1. [Talking to legacy clients](#talking-to-legacy-clients)
 	1. [Example](#example)
 1. [Cacheable list results](#cacheable-list-results)
+1. [Experimental per-request language preference](#experimental-per-request-language-preference)
 1. [Utilities](#utilities)
 	1. [Completion](#completion)
 	1. [Logging](#logging)
@@ -1021,6 +1022,25 @@ server := mcp.NewServer(impl, &mcp.ServerOptions{
 `SetCacheable` may run with the server's lock held, so it must not call back
 into the `Server`: adding or removing a feature, or ranging over
 `Server.Sessions`, deadlocks.
+
+## Experimental per-request language preference
+
+The draft [SEP-2792](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2792)
+lets clients set `mcp.MetaKeyAcceptLanguage` in request params' `Meta` map,
+for example `"fr-CA, fr;q=0.8"`. The Streamable HTTP transport mirrors the
+metadata into `Accept-Language`; other transports use metadata alone.
+
+On the server, use `mcp.AcceptLanguage(req)` in a handler or receiving
+middleware and pass it to `mcp.NegotiateLanguage` with the supported languages
+and your default. Use `mcp.SetContentLanguage(result, language)` to report
+the language you actually used, including the default on fallback. The same
+helper works for notification params. For localized JSON-RPC error data,
+report the language in the data object's `_meta` using
+`mcp.MetaKeyContentLanguage`; keep the JSON-RPC error code and message stable.
+
+Applications supply their own translations. Use available translations for
+display text such as titles, elicitation messages, and progress messages
+without translating identifiers, tokens, or property keys.
 
 ## Utilities
 
