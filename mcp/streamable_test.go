@@ -2927,7 +2927,7 @@ func TestCallToolFallbackOnHeaderMismatch(t *testing.T) {
 			}
 
 			if tt.cached != nil {
-				session.toolsCache.put(methodCacheKey{}, &ListToolsResult{
+				session.toolsCache.put("", &ListToolsResult{
 					Cacheable: Cacheable{TTLMs: 60_000},
 					Tools:     []*Tool{tt.cached},
 				})

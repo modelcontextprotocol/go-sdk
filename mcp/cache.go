@@ -11,24 +11,11 @@ import (
 )
 
 // methodCache is a per-method TTL cache for list and read results, as
-// described in SEP-2549.
+// described in SEP-2549. Each entry is keyed by cursor (for paginated list
+// methods) or URI (for resources/read).
 type methodCache[R CacheableResult] struct {
 	mu           sync.Mutex
-	cachedValues map[methodCacheKey]*cacheEntry[R]
-}
-
-type methodCacheKey struct {
-	target      string // cursor or resource URI
-	language    string
-	hasLanguage bool
-}
-
-func cacheKey(target string, params Params) methodCacheKey {
-	key := methodCacheKey{target: target}
-	if params != nil && !params.isNil() {
-		key.language, key.hasLanguage = decodeMetaValue[string](params.GetMeta(), MetaKeyAcceptLanguage)
-	}
-	return key
+	cachedValues map[string]*cacheEntry[R]
 }
 
 type cacheEntry[R CacheableResult] struct {
@@ -40,7 +27,7 @@ func (e *cacheEntry[R]) isValid() bool {
 	return time.Since(e.receivedAt) < time.Duration(e.result.GetTTLMs())*time.Millisecond
 }
 
-func (mc *methodCache[R]) get(key methodCacheKey) (R, bool) {
+func (mc *methodCache[R]) get(key string) (R, bool) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
 	entry, ok := mc.cachedValues[key]
@@ -59,11 +46,11 @@ func (mc *methodCache[R]) get(key methodCacheKey) (R, bool) {
 // put stores result under key whatever its TTL, because lookupTool reads
 // tools/list entries after they expire. To add a key to a full cache, it
 // removes the oldest entry.
-func (mc *methodCache[R]) put(key methodCacheKey, result R) {
+func (mc *methodCache[R]) put(key string, result R) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
 	if mc.cachedValues == nil {
-		mc.cachedValues = make(map[methodCacheKey]*cacheEntry[R])
+		mc.cachedValues = make(map[string]*cacheEntry[R])
 	}
 	if _, ok := mc.cachedValues[key]; !ok && len(mc.cachedValues) >= maxCacheEntries {
 		mc.deleteOldest()
@@ -81,7 +68,7 @@ const maxCacheEntries = 512
 // putCacheable stores result under key if its TTL is positive, and removes
 // the entry for key otherwise. To add a key to a full cache, it first removes
 // the expired entries and, if none have expired, the oldest one.
-func (mc *methodCache[R]) putCacheable(key methodCacheKey, result R) {
+func (mc *methodCache[R]) putCacheable(key string, result R) {
 	if result.GetTTLMs() <= 0 {
 		mc.invalidateKey(key)
 		return
@@ -89,10 +76,10 @@ func (mc *methodCache[R]) putCacheable(key methodCacheKey, result R) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
 	if mc.cachedValues == nil {
-		mc.cachedValues = make(map[methodCacheKey]*cacheEntry[R])
+		mc.cachedValues = make(map[string]*cacheEntry[R])
 	}
 	if _, ok := mc.cachedValues[key]; !ok && len(mc.cachedValues) >= maxCacheEntries {
-		maps.DeleteFunc(mc.cachedValues, func(_ methodCacheKey, e *cacheEntry[R]) bool { return !e.isValid() })
+		maps.DeleteFunc(mc.cachedValues, func(_ string, e *cacheEntry[R]) bool { return !e.isValid() })
 		if len(mc.cachedValues) >= maxCacheEntries {
 			mc.deleteOldest()
 		}
@@ -105,7 +92,7 @@ func (mc *methodCache[R]) putCacheable(key methodCacheKey, result R) {
 
 // deleteOldest removes the entry received first. mc.mu must be held.
 func (mc *methodCache[R]) deleteOldest() {
-	var oldestKey methodCacheKey
+	var oldestKey string
 	var oldest *cacheEntry[R]
 	for key, e := range mc.cachedValues {
 		if oldest == nil || e.receivedAt.Before(oldest.receivedAt) {
@@ -121,16 +108,10 @@ func (mc *methodCache[R]) invalidate() {
 	clear(mc.cachedValues)
 }
 
-func (mc *methodCache[R]) invalidateKey(key methodCacheKey) {
+func (mc *methodCache[R]) invalidateKey(key string) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
 	delete(mc.cachedValues, key)
-}
-
-func (mc *methodCache[R]) invalidateTarget(target string) {
-	mc.mu.Lock()
-	defer mc.mu.Unlock()
-	maps.DeleteFunc(mc.cachedValues, func(key methodCacheKey, _ *cacheEntry[R]) bool { return key.target == target })
 }
 
 // cursorParams is the constraint for list-method params that carry a pagination
@@ -141,12 +122,14 @@ type cursorParams interface {
 	cursorPtr() *string
 }
 
-func listCacheKey[P cursorParams](params P) methodCacheKey {
-	var cursor string
+// cachedListResult returns a cached list result keyed by the request cursor
+// (SEP-2549). It returns the zero value and false on miss or when params is nil.
+func cachedListResult[P cursorParams, R CacheableResult](cache *methodCache[R], params P) (R, bool) {
+	key := ""
 	if !params.isNil() {
 		if cp := params.cursorPtr(); cp != nil {
-			cursor = *cp
+			key = *cp
 		}
 	}
-	return cacheKey(cursor, params)
+	return cache.get(key)
 }

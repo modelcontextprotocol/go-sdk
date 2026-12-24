@@ -57,15 +57,6 @@ func languageMetaValue(data []byte, key string) (string, bool) {
 	return value, ok
 }
 
-func checkResponseLanguage(header http.Header, msg jsonrpc.Message) error {
-	if headerValue, present := combinedLanguageHeader(header, contentLanguageHeader); present {
-		if canonical, ok := messageContentLanguage(msg); ok && headerValue != canonical {
-			return errors.New("Content-Language header does not match response contentLanguage metadata")
-		}
-	}
-	return nil
-}
-
 // HTTP strips surrounding whitespace from a field line, and field values
 // cannot contain control characters other than internal tabs.
 func canMirrorLanguage(value string) bool {
