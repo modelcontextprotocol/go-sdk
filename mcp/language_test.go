@@ -45,6 +45,27 @@ func TestNegotiateLanguage(t *testing.T) {
 	}
 }
 
+func TestContentLanguage(t *testing.T) {
+	for _, tt := range []struct{ value, want string }{
+		{"fr", "fr"},
+		{"fr-CA, en", "fr-CA, en"},
+		{"zh-Hant-TW", "zh-Hant-TW"},
+		{"x-klingon", "x-klingon"},
+		{"not_a_language", ""},
+		{"fr;q=1", ""},
+		{"fr,", ""},
+		{"", ""},
+	} {
+		res := &CallToolResult{Meta: Meta{MetaKeyContentLanguage: tt.value}}
+		if got := ContentLanguage(res); got != tt.want {
+			t.Errorf("ContentLanguage(%q) = %q, want %q", tt.value, got, tt.want)
+		}
+	}
+	if got := ContentLanguage(&CallToolResult{Meta: Meta{MetaKeyContentLanguage: 1}}); got != "" {
+		t.Errorf("ContentLanguage(non-string) = %q, want empty", got)
+	}
+}
+
 func languageTestServer() *Server {
 	s := NewServer(testImpl, nil)
 	s.AddTool(&Tool{Name: "language", InputSchema: map[string]any{"type": "object"}},
