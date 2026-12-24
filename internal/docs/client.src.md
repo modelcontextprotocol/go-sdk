@@ -15,7 +15,8 @@ MCP allows clients to specify a set of filesystem
 ["roots"](https://modelcontextprotocol.io/specification/2025-06-18/client/roots).
 The SDK supports this as follows:
 
-**Client-side**: The SDK client always has the `roots.listChanged` capability.
+**Client-side**: By default, the SDK client has the `roots.listChanged`
+capability on protocol versions before `2026-07-28`.
 To add roots to a client, use the
 [`Client.AddRoots`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp#Client.AddRoots)
 and

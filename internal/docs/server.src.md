@@ -472,7 +472,7 @@ For a simpler API, use [`NewLoggingHandler`](https://pkg.go.dev/github.com/model
 By setting [`LoggingHandlerOptions.MinInterval`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp#LoggingHandlerOptions.MinInterval), the handler can be rate-limited
 to avoid spamming clients with too many messages.
 
-Servers always report the logging capability.
+By default, servers report the logging capability.
 
 
 **Client-side**:
