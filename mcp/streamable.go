@@ -2821,20 +2821,27 @@ func (c *streamableClientConn) handleSSE(ctx context.Context, requestSummary str
 	// The retry counter is only reset when progress is made (lastEventID advances).
 	// This prevents infinite retry loops when a server repeatedly terminates
 	// connections without making progress (#679).
-	var prevLastEventID string
+	var lastEventID, prevLastEventID string
 	retriesWithoutProgress := 0
 
 	for {
-		lastEventID, reconnectDelay, clientClosed := c.processStream(ctx, requestSummary, resp, forCall)
+		newLastEventID, reconnectDelay, clientClosed := c.processStream(ctx, requestSummary, resp, forCall)
 
 		// If the connection was closed by the client, we're done.
 		if clientClosed {
 			return
 		}
+		// A resumed stream may end before it carries any event ID. The position to
+		// resume from is then still that of the previous response.
+		if newLastEventID != "" {
+			lastEventID = newLastEventID
+		}
 		// If we don't have a last event ID, we can never get the call response, so
-		// there's nothing to resume. For the standalone stream, we can reconnect,
+		// there's nothing to resume: report a synthetic error for the call, whose
+		// caller is still waiting. For the standalone stream, we can reconnect,
 		// but we may just miss messages.
 		if lastEventID == "" && forCall != nil {
+			c.failCall(forCall, fmt.Errorf("request terminated without response"))
 			return
 		}
 
@@ -2849,7 +2856,13 @@ func (c *streamableClientConn) handleSSE(ctx context.Context, requestSummary str
 			retriesWithoutProgress++
 			if retriesWithoutProgress > c.maxRetries {
 				if ctx.Err() == nil {
-					c.failConnection(fmt.Errorf("%s: exceeded %d retries without progress (session ID: %v)", requestSummary, c.maxRetries, c.sessionID))
+					err := fmt.Errorf("%s: exceeded %d retries without progress (session ID: %v)", requestSummary, c.maxRetries, c.sessionID)
+					if forCall != nil {
+						// Only this call's stream is stuck: the session is still usable.
+						c.failCall(forCall, err)
+					} else {
+						c.failConnection(err)
+					}
 				}
 				return
 			}
@@ -2986,16 +2999,7 @@ func (c *streamableClientConn) processStream(ctx context.Context, requestSummary
 			return "", 0, true
 		}
 	}
-	// The loop finished without an error, indicating the server closed the stream.
-	//
-	// If the lastEventID is "", the stream is not retryable and we should
-	// report a synthetic error for the call.
-	//
-	// Note that this is different from the cancellation case above, since the
-	// caller is still waiting for a response that will never come.
-	if lastEventID == "" && forCall != nil {
-		c.failCall(forCall, fmt.Errorf("request terminated without response"))
-	}
+	// The stream ended or was interrupted before the call, if any, was answered.
 	return lastEventID, reconnectDelay, false
 }
 

@@ -936,6 +936,167 @@ data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info"
 	}
 }
 
+// TestStreamableClientResumptionKeepsLastEventID verifies that a stream which is
+// interrupted again before it carried any new event is still resumed from the
+// last event ID the client received.
+func TestStreamableClientResumptionKeepsLastEventID(t *testing.T) {
+	defer func(delay int64) {
+		reconnectInitialDelay.Store(delay)
+	}(reconnectInitialDelay.Load())
+	reconnectInitialDelay.Store(int64(10 * time.Millisecond))
+
+	const message = `{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"test"}}`
+	sse := header{"Content-Type": "text/event-stream"}
+
+	ctx := context.Background()
+	var callID any
+	var callResumes, standaloneResumes atomic.Int32
+	standaloneDone := make(chan struct{}) // closed when the standalone stream is resumed twice
+	allDone := make(chan struct{})        // closed when the test exits
+	fake := &fakeStreamableServer{
+		t: t,
+		responses: fakeResponses{
+			{"POST", "", methodInitialize, ""}: {
+				header: header{
+					"Content-Type":  "application/json",
+					sessionIDHeader: "123",
+				},
+				body: jsonBody(t, initResp),
+			},
+			{"POST", "123", notificationInitialized, ""}: {status: http.StatusAccepted},
+			// The standalone stream carries one event, then is interrupted.
+			{"GET", "123", "", ""}: {
+				header: sse,
+				responseFunc: func(*jsonrpc.Request) (string, int) {
+					if standaloneResumes.Load() > 0 {
+						t.Error("standalone stream was resumed without its Last-Event-ID")
+					}
+					return "id: standalone_0\ndata: " + message + "\n\n", http.StatusOK
+				},
+			},
+			// Its first resumption is interrupted before any event, and the second
+			// one hangs.
+			{"GET", "123", "", "standalone_0"}: {
+				header: sse,
+				responseFunc: func(*jsonrpc.Request) (string, int) {
+					if standaloneResumes.Add(1) == 2 {
+						close(standaloneDone)
+						<-allDone
+					}
+					return "", http.StatusOK
+				},
+			},
+			// The call's stream is interrupted after the priming event.
+			{"POST", "123", methodCallTool, ""}: {
+				header: sse,
+				responseFunc: func(r *jsonrpc.Request) (string, int) {
+					callID = r.ID.Raw()
+					return "id: call_0\ndata: \n\n", http.StatusOK
+				},
+			},
+			// Its first resumption is interrupted before any event, and the second
+			// one carries the response.
+			{"GET", "123", "", "call_0"}: {
+				header: sse,
+				responseFunc: func(*jsonrpc.Request) (string, int) {
+					if callResumes.Add(1) == 1 {
+						return "", http.StatusOK
+					}
+					return fmt.Sprintf("id: call_1\ndata: {\"jsonrpc\":\"2.0\",\"id\":%v,\"result\":{\"content\":[]}}\n\n", callID), http.StatusOK
+				},
+			},
+			{"DELETE", "123", "", ""}: {optional: true},
+		},
+	}
+	httpServer := httptest.NewServer(fake)
+	defer httpServer.Close()
+	defer close(allDone) // must run before httpServer.Close, to avoid deadlock
+
+	session, err := NewClient(testImpl, nil).Connect(ctx,
+		&StreamableClientTransport{Endpoint: httpServer.URL},
+		&ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer session.Close()
+
+	if _, err := session.CallTool(ctx, &CallToolParams{Name: "test"}); err != nil {
+		t.Errorf("CallTool: %v", err)
+	}
+	select {
+	case <-standaloneDone:
+	case <-time.After(5 * time.Second):
+		t.Errorf("standalone stream was resumed %d times from its last event, want 2", standaloneResumes.Load())
+	}
+}
+
+// TestStreamableClientResumptionWithoutProgress verifies that a call fails, and
+// the session stays usable, when no resumption of the call's stream carries an
+// event.
+func TestStreamableClientResumptionWithoutProgress(t *testing.T) {
+	defer func(delay int64) {
+		reconnectInitialDelay.Store(delay)
+	}(reconnectInitialDelay.Load())
+	reconnectInitialDelay.Store(int64(time.Millisecond))
+
+	const maxRetries = 2
+	sse := header{"Content-Type": "text/event-stream"}
+	var resumes atomic.Int32
+	fake := &fakeStreamableServer{
+		t: t,
+		responses: fakeResponses{
+			{"POST", "", methodInitialize, ""}: {
+				header: header{
+					"Content-Type":  "application/json",
+					sessionIDHeader: "123",
+				},
+				body: jsonBody(t, initResp),
+			},
+			{"POST", "123", notificationInitialized, ""}: {status: http.StatusAccepted},
+			{"POST", "123", methodCallTool, ""}: {
+				header: sse,
+				body:   "id: call_0\ndata: \n\n",
+			},
+			{"GET", "123", "", "call_0"}: {
+				header: sse,
+				responseFunc: func(*jsonrpc.Request) (string, int) {
+					resumes.Add(1)
+					return "", http.StatusOK
+				},
+			},
+			{"POST", "123", methodPing, ""}: {
+				header: header{"Content-Type": "application/json"},
+				responseFunc: func(r *jsonrpc.Request) (string, int) {
+					return jsonBody(t, resp(r.ID.Raw().(int64), &emptyResult{}, nil)), http.StatusOK
+				},
+			},
+			{"DELETE", "123", "", ""}: {optional: true},
+		},
+	}
+	httpServer := httptest.NewServer(fake)
+	defer httpServer.Close()
+
+	ctx := context.Background()
+	session, err := NewClient(testImpl, nil).Connect(ctx,
+		&StreamableClientTransport{Endpoint: httpServer.URL, DisableStandaloneSSE: true, MaxRetries: maxRetries},
+		&ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer session.Close()
+
+	if _, err := session.CallTool(ctx, &CallToolParams{Name: "test"}); err == nil {
+		t.Error("CallTool succeeded unexpectedly")
+	}
+	// The first resumption is not a retry.
+	if got := resumes.Load(); got != maxRetries+1 {
+		t.Errorf("the stream was resumed %d times, want %d", got, maxRetries+1)
+	}
+	if err := session.Ping(ctx, nil); err != nil {
+		t.Errorf("Ping after the failed call: %v", err)
+	}
+}
+
 func TestStreamableClientDisableStandaloneSSE(t *testing.T) {
 	ctx := context.Background()
 
