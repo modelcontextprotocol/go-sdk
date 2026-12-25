@@ -363,6 +363,25 @@ func TestParseURLElicitationRequiredError(t *testing.T) {
 		}
 	})
 
+	t.Run("wrapped by a tool handler", func(t *testing.T) {
+		cs, _, cleanup := basicConnection(t, func(s *Server) {
+			s.AddTool(&Tool{Name: "needs-auth", InputSchema: json.RawMessage(`{"type":"object"}`)},
+				func(context.Context, *CallToolRequest) (*CallToolResult, error) {
+					return nil, fmt.Errorf("listing files: %w", URLElicitationRequiredError(want))
+				})
+		})
+		defer cleanup()
+
+		_, err := cs.CallTool(t.Context(), &CallToolParams{Name: "needs-auth"})
+		got, ok, parseErr := ParseURLElicitationRequiredError(err)
+		if !ok || parseErr != nil {
+			t.Fatalf("CallTool error %v: got ok=%v, parseErr=%v; want ok=true, parseErr=nil", err, ok, parseErr)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("elicitations mismatch (-want +got):\n%s", diff)
+		}
+	})
+
 	for _, tc := range []struct {
 		name string
 		err  error
