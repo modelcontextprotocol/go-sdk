@@ -16,6 +16,8 @@ import (
 type methodCache[R CacheableResult] struct {
 	mu           sync.Mutex
 	cachedValues map[string]*cacheEntry[R]
+	// generation counts the invalidations. See dropIfInvalidated.
+	generation uint64
 }
 
 type cacheEntry[R CacheableResult] struct {
@@ -69,12 +71,12 @@ const maxCacheEntries = 512
 // the entry for key otherwise. To add a key to a full cache, it first removes
 // the expired entries and, if none have expired, the oldest one.
 func (mc *methodCache[R]) putCacheable(key string, result R) {
-	if result.GetTTLMs() <= 0 {
-		mc.invalidateKey(key)
-		return
-	}
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
+	if result.GetTTLMs() <= 0 {
+		delete(mc.cachedValues, key)
+		return
+	}
 	if mc.cachedValues == nil {
 		mc.cachedValues = make(map[string]*cacheEntry[R])
 	}
@@ -105,13 +107,33 @@ func (mc *methodCache[R]) deleteOldest() {
 func (mc *methodCache[R]) invalidate() {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
+	mc.generation++
 	clear(mc.cachedValues)
 }
 
 func (mc *methodCache[R]) invalidateKey(key string) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
+	mc.generation++
 	delete(mc.cachedValues, key)
+}
+
+func (mc *methodCache[R]) currentGeneration() uint64 {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	return mc.generation
+}
+
+// dropIfInvalidated removes the entry for key if the cache was invalidated
+// since its generation was gen. A result requested at gen may have been
+// produced before the change that caused the invalidation, so it must not be
+// served from the cache.
+func (mc *methodCache[R]) dropIfInvalidated(key string, gen uint64) {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if mc.generation != gen {
+		delete(mc.cachedValues, key)
+	}
 }
 
 // cursorParams is the constraint for list-method params that carry a pagination

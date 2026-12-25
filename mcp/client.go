@@ -1224,12 +1224,14 @@ func (cs *ClientSession) ListPrompts(ctx context.Context, params *ListPromptsPar
 		}
 		params = injectRequestMeta(cs, params)
 	}
+	gen := cs.promptsCache.currentGeneration()
 	result, err := handleSend[*ListPromptsResult](ctx, methodListPrompts, newClientRequest(cs, orZero[Params](params)))
 	if err != nil {
 		return nil, err
 	}
 	if cs.usesNewProtocol() {
 		cs.promptsCache.putCacheable(params.Cursor, result)
+		cs.promptsCache.dropIfInvalidated(params.Cursor, gen)
 	}
 	return result, nil
 }
@@ -1250,6 +1252,7 @@ func (cs *ClientSession) ListTools(ctx context.Context, params *ListToolsParams)
 		}
 		params = injectRequestMeta(cs, params)
 	}
+	gen := cs.toolsCache.currentGeneration()
 	result, err := handleSend[*ListToolsResult](ctx, methodListTools, newClientRequest(cs, orZero[Params](params)))
 	if err != nil {
 		return nil, err
@@ -1257,6 +1260,7 @@ func (cs *ClientSession) ListTools(ctx context.Context, params *ListToolsParams)
 	result.Tools = filterValidTools(cs.client.opts.Logger, result.Tools)
 	if cs.usesNewProtocol() {
 		cs.toolsCache.put(params.Cursor, result)
+		cs.toolsCache.dropIfInvalidated(params.Cursor, gen)
 	}
 	return result, nil
 }
@@ -1363,12 +1367,14 @@ func (cs *ClientSession) ListResources(ctx context.Context, params *ListResource
 		}
 		params = injectRequestMeta(cs, params)
 	}
+	gen := cs.resourcesCache.currentGeneration()
 	result, err := handleSend[*ListResourcesResult](ctx, methodListResources, newClientRequest(cs, orZero[Params](params)))
 	if err != nil {
 		return nil, err
 	}
 	if cs.usesNewProtocol() {
 		cs.resourcesCache.putCacheable(params.Cursor, result)
+		cs.resourcesCache.dropIfInvalidated(params.Cursor, gen)
 	}
 	return result, nil
 }
@@ -1381,12 +1387,14 @@ func (cs *ClientSession) ListResourceTemplates(ctx context.Context, params *List
 		}
 		params = injectRequestMeta(cs, params)
 	}
+	gen := cs.resourceTemplatesCache.currentGeneration()
 	result, err := handleSend[*ListResourceTemplatesResult](ctx, methodListResourceTemplates, newClientRequest(cs, orZero[Params](params)))
 	if err != nil {
 		return nil, err
 	}
 	if cs.usesNewProtocol() {
 		cs.resourceTemplatesCache.putCacheable(params.Cursor, result)
+		cs.resourceTemplatesCache.dropIfInvalidated(params.Cursor, gen)
 	}
 	return result, nil
 }
@@ -1411,6 +1419,7 @@ func (cs *ClientSession) ReadResource(ctx context.Context, params *ReadResourceP
 	if cs.usesNewProtocol() {
 		params = injectRequestMeta(cs, params)
 	}
+	gen := cs.readResourceCache.currentGeneration()
 	result, err := handleSend[*ReadResourceResult](ctx, methodReadResource, newClientRequest(cs, orZero[Params](params)))
 	if err != nil {
 		return nil, err
@@ -1420,6 +1429,7 @@ func (cs *ClientSession) ReadResource(ctx context.Context, params *ReadResourceP
 	// specification declares not cacheable.
 	if useCache && !result.retried && !result.NeedsInput() {
 		cs.readResourceCache.putCacheable(params.URI, result)
+		cs.readResourceCache.dropIfInvalidated(params.URI, gen)
 	}
 	return result, nil
 }

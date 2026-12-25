@@ -1934,3 +1934,110 @@ func TestCallToolPreservesSharedParams(t *testing.T) {
 		})
 	}
 }
+
+// TestClientCacheInvalidatedInFlight checks that a result the server produced
+// before a change is not cached if it arrives after the notification of that
+// change, which would hide the change until the TTL expires.
+func TestClientCacheInvalidatedInFlight(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var text atomic.Value
+	text.Store("old")
+	srv := NewServer(testImpl, &ServerOptions{
+		SetCacheable: func(_ context.Context, _ Request, c *Cacheable) {
+			c.TTLMs = 60_000
+		},
+		SubscribeHandler:   func(context.Context, *SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *UnsubscribeRequest) error { return nil },
+	})
+	AddTool(srv, &Tool{Name: "tool1"}, sayHi)
+	srv.AddResource(&Resource{Name: "res", URI: "test://res"},
+		func(context.Context, *ReadResourceRequest) (*ReadResourceResult, error) {
+			return &ReadResourceResult{Contents: []*ResourceContents{{Text: text.Load().(string)}}}, nil
+		})
+
+	// The first response to each of these methods is delayed until release is
+	// closed, after the server has produced it.
+	produced := make(chan string, 2)
+	release := make(chan struct{})
+	var seen sync.Map
+	srv.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
+		return func(ctx context.Context, method string, req Request) (Result, error) {
+			res, err := next(ctx, method, req)
+			if method == methodListTools || method == methodReadResource {
+				if _, loaded := seen.LoadOrStore(method, true); !loaded {
+					produced <- method
+					<-release
+				}
+			}
+			return res, err
+		}
+	})
+
+	notified := make(chan struct{}, 2)
+	cs := mustConnect(t, srv, &ClientOptions{
+		ToolListChangedHandler: func(context.Context, *ToolListChangedRequest) { notified <- struct{}{} },
+		ResourceUpdatedHandler: func(context.Context, *ResourceUpdatedNotificationRequest) { notified <- struct{}{} },
+	})
+	if err := cs.Subscribe(ctx, &SubscribeParams{URI: "test://res"}); err != nil {
+		t.Fatal(err)
+	}
+	for { // wait for the subscription
+		srv.mu.Lock()
+		n := len(srv.resourceSubscriptions) + len(srv.toolChangeSubscriptions)
+		srv.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	wait := func(what string) {
+		t.Helper()
+		select {
+		case <-produced:
+		case <-notified:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if _, err := cs.ListTools(ctx, nil); err != nil {
+			t.Errorf("ListTools() error = %v", err)
+		}
+	})
+	wg.Go(func() {
+		if _, err := cs.ReadResource(ctx, &ReadResourceParams{URI: "test://res"}); err != nil {
+			t.Errorf("ReadResource() error = %v", err)
+		}
+	})
+	wait("the first response")
+	wait("the second response")
+
+	AddTool(srv, &Tool{Name: "tool2"}, sayHi)
+	text.Store("new")
+	if err := srv.ResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: "test://res"}); err != nil {
+		t.Fatal(err)
+	}
+	wait("the first notification")
+	wait("the second notification")
+	close(release)
+	wg.Wait()
+
+	tools, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(tools.Tools); got != 2 {
+		t.Errorf("after the change, ListTools returned %d tools, want 2", got)
+	}
+	res, err := cs.ReadResource(ctx, &ReadResourceParams{URI: "test://res"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Contents[0].Text; got != "new" {
+		t.Errorf("after the change, ReadResource returned %q, want %q", got, "new")
+	}
+}
