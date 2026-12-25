@@ -1272,7 +1272,7 @@ func (cs *ClientSession) CallTool(ctx context.Context, params *CallToolParams) (
 	if params == nil {
 		params = new(CallToolParams)
 	}
-	if params.Arguments == nil {
+	if isNilValue(params.Arguments) {
 		// Avoid sending nil over the wire.
 		copy := *params
 		params = &copy
@@ -1299,6 +1299,19 @@ func (cs *ClientSession) CallTool(ctx context.Context, params *CallToolParams) (
 		}
 	}
 	return res, err
+}
+
+// isNilValue reports whether v is nil or holds a nil map, pointer or slice,
+// all of which marshal to JSON null.
+func isNilValue(v any) bool {
+	switch rv := reflect.ValueOf(v); rv.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 // refreshTool clears the tools cache and re-lists tools until it finds the

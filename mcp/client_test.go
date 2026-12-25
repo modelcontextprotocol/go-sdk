@@ -1934,3 +1934,33 @@ func TestCallToolPreservesSharedParams(t *testing.T) {
 		})
 	}
 }
+
+// TestCallTool_NilArguments checks that nil arguments of any type are sent as
+// an empty object: the spec does not allow "arguments": null.
+func TestCallTool_NilArguments(t *testing.T) {
+	type args struct{ X int }
+	var got string
+	srv := NewServer(testImpl, nil)
+	srv.AddTool(&Tool{Name: "tool", InputSchema: map[string]any{"type": "object"}},
+		func(_ context.Context, req *CallToolRequest) (*CallToolResult, error) {
+			got = string(req.Params.Arguments)
+			return &CallToolResult{}, nil
+		})
+	cs := mustConnect(t, srv, nil)
+	for _, arguments := range []any{
+		nil,
+		map[string]any(nil),
+		json.RawMessage(nil),
+		(*args)(nil),
+	} {
+		t.Run(fmt.Sprintf("%T", arguments), func(t *testing.T) {
+			params := &CallToolParams{Name: "tool", Arguments: arguments}
+			if _, err := cs.CallTool(t.Context(), params); err != nil {
+				t.Fatal(err)
+			}
+			if want := "{}"; got != want {
+				t.Errorf("the server received arguments %s, want %s", got, want)
+			}
+		})
+	}
+}
