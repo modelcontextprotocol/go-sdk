@@ -2731,16 +2731,15 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 }
 
 func (c *streamableClientConn) setMCPHeaders(req *http.Request, msg jsonrpc.Message) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	// Get the token before locking c.mu: it may need a slow round trip to the
+	// authorization server.
 	if c.oauthHandler != nil {
 		ts, err := c.oauthHandler.TokenSource(c.ctx)
 		if err != nil {
 			return err
 		}
 		if ts != nil {
-			token, err := ts.Token()
+			token, err := tokenWithContext(req.Context(), ts)
 			if err != nil {
 				// If the error is an invalid_grant oauth2.RetrieveError it indicates
 				// that the token source doesn't have valid authorization for the token
@@ -2760,6 +2759,9 @@ func (c *streamableClientConn) setMCPHeaders(req *http.Request, msg jsonrpc.Mess
 			}
 		}
 	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if pv := protocolVersionFromMessage(msg); pv != "" {
 		req.Header.Set(protocolVersionHeader, pv)
 	} else if c.initializedResult != nil {
@@ -2772,6 +2774,28 @@ func (c *streamableClientConn) setMCPHeaders(req *http.Request, msg jsonrpc.Mess
 	}
 
 	return nil
+}
+
+// tokenWithContext returns the result of ts.Token, or ctx's error if ctx is done
+// first. [oauth2.TokenSource] takes no context, so a token refresh that the
+// authorization server does not answer would otherwise block the caller past
+// its deadline. In that case ts.Token is left to finish in the background.
+func tokenWithContext(ctx context.Context, ts oauth2.TokenSource) (*oauth2.Token, error) {
+	type result struct {
+		token *oauth2.Token
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		token, err := ts.Token()
+		done <- result{token, err}
+	}()
+	select {
+	case r := <-done:
+		return r.token, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // protocolVersionFromMessage recovers the SEP-2575 `_meta.protocolVersion`

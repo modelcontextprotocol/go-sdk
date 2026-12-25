@@ -1452,6 +1452,88 @@ func TestStreamableClientOAuth_ExpiredTokenWithoutRefreshToken(t *testing.T) {
 	}
 }
 
+// TestStreamableClientOAuth_UnresponsiveTokenRefresh checks that a call returns
+// at its deadline, and Close stays bounded, when the authorization server
+// accepts the token refresh request but never answers it.
+func TestStreamableClientOAuth_UnresponsiveTokenRefresh(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		bound time.Duration
+		run   func(*testing.T, *ClientSession)
+	}{
+		{"call", 5 * time.Second, func(t *testing.T, session *ClientSession) {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			if _, err := session.ListTools(ctx, nil); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("ListTools() error = %v, want %v", err, context.DeadlineExceeded)
+			}
+		}},
+		{"close", closeDeleteTimeout + 5*time.Second, func(t *testing.T, session *ClientSession) {
+			session.Close()
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			released := make(chan struct{})
+			release := sync.OnceFunc(func() { close(released) })
+			tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				<-released
+				http.Error(w, "released", http.StatusInternalServerError)
+			}))
+			defer tokenServer.Close()
+			server := NewServer(testImpl, nil)
+			httpServer := httptest.NewServer(NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, nil))
+			defer httpServer.Close()
+
+			// The access token is valid for one more second: oauth2 refreshes a
+			// token 10 seconds before it expires.
+			cfg := &oauth2.Config{ClientID: "client", Endpoint: oauth2.Endpoint{TokenURL: tokenServer.URL}}
+			oauthHandler, err := auth.NewAuthorizationCodeHandler(&auth.AuthorizationCodeHandlerConfig{
+				RedirectURL:         "http://localhost:12345/callback",
+				PreregisteredClient: &oauthex.ClientCredentials{ClientID: "client"},
+				AuthorizationCodeFetcher: func(context.Context, *auth.AuthorizationArgs) (*auth.AuthorizationResult, error) {
+					return nil, errTestAuthorizeFailed
+				},
+				InitialTokenSource: cfg.TokenSource(context.Background(), &oauth2.Token{
+					AccessToken:  "access",
+					RefreshToken: "refresh",
+					Expiry:       time.Now().Add(11 * time.Second),
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := NewClient(testImpl, nil).Connect(context.Background(), &StreamableClientTransport{
+				Endpoint:             httpServer.URL,
+				OAuthHandler:         oauthHandler,
+				DisableStandaloneSSE: true,
+			}, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+			if err != nil {
+				t.Fatalf("client.Connect() failed: %v", err)
+			}
+			defer session.Close()
+			defer release() // before the deferred calls above, which wait for the refresh
+			if session.ID() == "" {
+				t.Fatal("empty session ID: Close would not send DELETE")
+			}
+			time.Sleep(1100 * time.Millisecond)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tt.run(t, session)
+			}()
+			select {
+			case <-done:
+			case <-time.After(tt.bound):
+				t.Errorf("still blocked on the token refresh after %v", tt.bound)
+				release()
+				<-done
+			}
+		})
+	}
+}
+
 // discoverResult is the canned successful DiscoverResult returned by
 // fakeStreamableServer setups in the tests below.
 var discoverResult = &DiscoverResult{
