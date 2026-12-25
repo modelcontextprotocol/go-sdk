@@ -2803,6 +2803,17 @@ func (c *streamableClientConn) handleJSON(requestSummary string, resp *http.Resp
 		c.endCall(forCall, fmt.Errorf("%s: failed to decode response: %v", requestSummary, err))
 		return
 	}
+	// The body is the only answer that the call will get, so if it is not a
+	// response to the call, end the call here: its caller would wait forever.
+	if resp, ok := msg.(*jsonrpc.Response); !ok || resp.ID != forCall.ID {
+		err := fmt.Errorf("%s: the response does not match the request", requestSummary)
+		if ok && !resp.ID.IsValid() && resp.Error != nil {
+			// The ID of an error response is optional.
+			err = resp.Error
+		}
+		c.failCall(forCall, err)
+		return
+	}
 	select {
 	case c.incoming <- msg:
 	case <-c.done:

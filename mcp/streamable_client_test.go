@@ -2259,6 +2259,92 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 	}
 }
 
+// TestStreamableClientUnmatchedJSONResponse verifies that a call ends when the
+// application/json body sent in reply to it is not a response to that call.
+// Nothing else can answer the call, so it would otherwise never return.
+func TestStreamableClientUnmatchedJSONResponse(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		wantCode int64 // if non-zero, the code of the JSON-RPC error to return
+	}{
+		{
+			// The ID of an error response is optional in the MCP schema.
+			name:     "error without an ID",
+			body:     `{"jsonrpc":"2.0","error":{"code":-32600,"message":"rejected"}}`,
+			wantCode: jsonrpc.CodeInvalidRequest,
+		},
+		{
+			name: "response to another request",
+			body: `{"jsonrpc":"2.0","id":"other","result":{"content":[]}}`,
+		},
+		{
+			name: "notification",
+			body: `{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"x"}}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int32
+			fake := &fakeStreamableServer{
+				t: t,
+				responses: fakeResponses{
+					{"POST", "", methodInitialize, ""}: {
+						header: header{
+							"Content-Type":  "application/json",
+							sessionIDHeader: "123",
+						},
+						body: jsonBody(t, initResp),
+					},
+					{"POST", "123", notificationInitialized, ""}: {status: http.StatusAccepted},
+					{"POST", "123", methodCallTool, ""}: {
+						header: header{"Content-Type": "application/json"},
+						responseFunc: func(r *jsonrpc.Request) (string, int) {
+							if calls.Add(1) == 1 {
+								return test.body, http.StatusOK
+							}
+							return jsonBody(t, resp(r.ID.Raw().(int64), &CallToolResult{}, nil)), http.StatusOK
+						},
+					},
+					{"POST", "123", notificationCancelled, ""}: {status: http.StatusAccepted, optional: true},
+					{"DELETE", "123", "", ""}:                  {optional: true},
+				},
+			}
+			httpServer := httptest.NewServer(fake)
+			defer httpServer.Close()
+
+			session, err := NewClient(testImpl, nil).Connect(context.Background(),
+				&StreamableClientTransport{Endpoint: httpServer.URL, DisableStandaloneSSE: true},
+				&ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			defer session.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, err = session.CallTool(ctx, &CallToolParams{Name: "test"})
+			if err == nil {
+				t.Fatal("CallTool succeeded unexpectedly")
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("CallTool did not return until its context expired")
+			}
+			if test.wantCode != 0 {
+				var jerr *jsonrpc.Error
+				if !errors.As(err, &jerr) || jerr.Code != test.wantCode {
+					t.Errorf("CallTool: got error %v, want one with code %d", err, test.wantCode)
+				}
+			}
+
+			// Only the call failed: the session is still usable.
+			if _, err := session.CallTool(context.Background(), &CallToolParams{Name: "test"}); err != nil {
+				t.Errorf("second CallTool: %v", err)
+			}
+		})
+	}
+}
+
 // TestStreamableClient_StatelessSubscriptionsListen404 verifies that in stateless mode
 // (protocol 2026-07-28), when a server rejects subscriptions/listen with 404 (e.g. Copilot MCP server),
 // the client connection survives and subsequent RPCs (such as tools/list) succeed.
