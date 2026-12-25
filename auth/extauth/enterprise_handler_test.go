@@ -236,6 +236,79 @@ func TestEnterpriseHandler_Authorize_E2E(t *testing.T) {
 	}
 }
 
+// TestEnterpriseHandler_ClientAuthMethod verifies that the JWT bearer grant
+// authenticates the client with a method that the authorization server supports.
+func TestEnterpriseHandler_ClientAuthMethod(t *testing.T) {
+	const idJAGToken = "id-jag-token-from-idp"
+
+	for _, tt := range []struct {
+		name      string
+		supported string // JSON value of token_endpoint_auth_methods_supported
+		secret    string
+		wantBasic bool
+	}{
+		{"basic only", `["client_secret_basic"]`, "mcp_secret", true},
+		{"post only", `["client_secret_post"]`, "mcp_secret", false},
+		{"public client", `["client_secret_basic", "none"]`, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			idpServer := oauthtest.NewFakeIdPServer(oauthtest.IdPConfig{
+				PreregisteredClients: map[string]oauthtest.ClientInfo{
+					"idp_client_id": {Secret: "idp_secret"},
+				},
+				TokenExchangeConfig: &oauthtest.TokenExchangeConfig{IDJAGToken: idJAGToken},
+			})
+			idpServer.Start(t)
+
+			mux := http.NewServeMux()
+			mcpAuthServer := httptest.NewServer(mux)
+			t.Cleanup(mcpAuthServer.Close)
+			mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{
+					"issuer": %[1]q,
+					"authorization_endpoint": "%[1]s/authorize",
+					"token_endpoint": "%[1]s/token",
+					"response_types_supported": ["code"],
+					"token_endpoint_auth_methods_supported": %[2]s
+				}`, mcpAuthServer.URL, tt.supported)
+			})
+			mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+				id, secret, basic := r.BasicAuth()
+				if !basic {
+					id, secret = r.PostFormValue("client_id"), r.PostFormValue("client_secret")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if basic != tt.wantBasic || id != "mcp_client_id" || secret != tt.secret {
+					t.Errorf("token request: basic = %t, client ID = %q, secret = %q; want %t, %q, %q",
+						basic, id, secret, tt.wantBasic, "mcp_client_id", tt.secret)
+					w.WriteHeader(http.StatusUnauthorized)
+					fmt.Fprint(w, `{"error": "invalid_client"}`)
+					return
+				}
+				fmt.Fprint(w, `{"access_token": "access", "token_type": "Bearer", "expires_in": 3600}`)
+			})
+
+			config := validEnterpriseHandlerConfig()
+			config.IdPIssuerURL = idpServer.URL()
+			config.IdPCredentials.ClientSecretAuth = &oauthex.ClientSecretAuth{ClientSecret: "idp_secret"}
+			config.MCPAuthServerURL = mcpAuthServer.URL
+			if tt.secret != "" {
+				config.MCPCredentials.ClientSecretAuth = &oauthex.ClientSecretAuth{ClientSecret: tt.secret}
+			}
+			handler, err := NewEnterpriseHandler(config)
+			if err != nil {
+				t.Fatalf("NewEnterpriseHandler failed: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "https://mcp.example.com/api", nil)
+			resp := &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: http.NoBody, Request: req}
+			if err := handler.Authorize(t.Context(), req, resp); err != nil {
+				t.Errorf("Authorize failed: %v", err)
+			}
+		})
+	}
+}
+
 // TestEnterpriseHandler_ConcurrentAuthorize verifies that Authorize can run
 // while other goroutines call Authorize and TokenSource, as the transport does
 // when concurrent requests fail with 401. It fails under the race detector if

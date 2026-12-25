@@ -216,7 +216,7 @@ func (h *EnterpriseHandler) Authorize(ctx context.Context, req *http.Request, re
 	// The ID-JAG is in the AccessToken field of the token (despite the name)
 	accessToken, err := exchangeJWTBearer(
 		ctx,
-		mcpMeta.TokenEndpoint,
+		mcpMeta,
 		idJAGToken.AccessToken,
 		h.config.MCPCredentials,
 		httpClient,
@@ -236,7 +236,7 @@ func (h *EnterpriseHandler) Authorize(ctx context.Context, req *http.Request, re
 // for an access token using JWT Bearer Grant per RFC 7523.
 func exchangeJWTBearer(
 	ctx context.Context,
-	tokenEndpoint string,
+	meta *oauthex.AuthServerMeta,
 	assertion string,
 	clientCreds *oauthex.ClientCredentials,
 	httpClient *http.Client,
@@ -244,12 +244,12 @@ func exchangeJWTBearer(
 	cfg := &oauth2.Config{
 		ClientID: clientCreds.ClientID,
 		Endpoint: oauth2.Endpoint{
-			TokenURL:  tokenEndpoint,
+			TokenURL:  meta.TokenEndpoint,
 			AuthStyle: oauth2.AuthStyleInParams,
 		},
 	}
-	// Set ClientSecret if ClientSecretAuth is configured
 	if clientCreds.ClientSecretAuth != nil {
+		cfg.Endpoint.AuthStyle = selectTokenAuthMethod(meta.TokenEndpointAuthMethodsSupported)
 		cfg.ClientSecret = clientCreds.ClientSecretAuth.ClientSecret
 	}
 

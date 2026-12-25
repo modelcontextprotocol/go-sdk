@@ -23,6 +23,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth/extauth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
+	"golang.org/x/oauth2"
 )
 
 // scenarioHandler is the function signature for all conformance test scenarios.
@@ -89,6 +90,7 @@ func init() {
 		registerScenario(scenario, runAuthClient)
 	}
 	registerScenario("auth/client-credentials-basic", runClientCredentialsClient)
+	registerScenario("auth/enterprise-managed-authorization", runEnterpriseManagedAuthorizationClient)
 }
 
 // ============================================================================
@@ -304,6 +306,47 @@ func runAuthClient(ctx context.Context, serverURL string, configCtx map[string]a
 		return fmt.Errorf("session.CallTool('test-tool'): %v", err)
 	}
 
+	return nil
+}
+
+// runEnterpriseManagedAuthorizationClient authorizes with Enterprise Managed
+// Authorization (SEP-990), using the ID token and credentials that the scenario
+// provides.
+func runEnterpriseManagedAuthorizationClient(ctx context.Context, serverURL string, configCtx map[string]any) error {
+	str := func(key string) string {
+		v, _ := configCtx[key].(string)
+		return v
+	}
+	prm, err := oauthex.GetProtectedResourceMetadata(ctx, strings.TrimSuffix(serverURL, "/mcp")+"/.well-known/oauth-protected-resource/mcp", serverURL, nil)
+	if err != nil {
+		return fmt.Errorf("failed to get protected resource metadata: %w", err)
+	}
+	authHandler, err := extauth.NewEnterpriseHandler(&extauth.EnterpriseHandlerConfig{
+		IdPIssuerURL:     str("idp_issuer"),
+		IdPCredentials:   &oauthex.ClientCredentials{ClientID: str("idp_client_id")},
+		MCPAuthServerURL: prm.AuthorizationServers[0],
+		MCPResourceURI:   prm.Resource,
+		MCPCredentials: &oauthex.ClientCredentials{
+			ClientID:         str("client_id"),
+			ClientSecretAuth: &oauthex.ClientSecretAuth{ClientSecret: str("client_secret")},
+		},
+		IDTokenFetcher: func(context.Context) (*oauth2.Token, error) {
+			return (&oauth2.Token{}).WithExtra(map[string]any{"id_token": str("idp_id_token")}), nil
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create auth handler: %w", err)
+	}
+
+	session, err := connectToServer(ctx, serverURL, withOAuthHandler(authHandler))
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	if _, err := session.ListTools(ctx, nil); err != nil {
+		return fmt.Errorf("session.ListTools(): %v", err)
+	}
 	return nil
 }
 
