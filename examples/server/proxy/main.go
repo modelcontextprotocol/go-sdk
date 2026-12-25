@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -31,6 +32,12 @@ func (h *HeaderForwardingTransport) RoundTrip(req *http.Request) (*http.Response
 	// Retrieve headers from the context.
 	if headers, ok := req.Context().Value(headerContextKey).(http.Header); ok {
 		for key, values := range headers {
+			// Skip the headers that describe the MCP request itself, such as
+			// Content-Type and Mcp-Session-Id. The outgoing request is a different
+			// one, with its own values, and the backend rejects repeated ones.
+			if _, ok := req.Header[key]; ok || strings.HasPrefix(key, "Mcp-") {
+				continue
+			}
 			// Copy all values for each header.
 			for _, value := range values {
 				newReq.Header.Add(key, value)
