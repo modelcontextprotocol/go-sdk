@@ -21,6 +21,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/internal/util"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
 )
 
 // ClientIDMetadataDocumentConfig is used to configure the Client ID Metadata Document
@@ -158,7 +159,8 @@ type AuthorizationCodeHandlerConfig struct {
 	// to obtain the [oauth2.TokenSource] returned by
 	// [AuthorizationCodeHandler.TokenSource]. Implementations must use the
 	// provided context, which is properly configured for constructing a
-	// TokenSource. The default is to call [oauth2.Config.TokenSource].
+	// TokenSource. The default refreshes the token like
+	// [oauth2.Config.TokenSource], and also sends the resource parameter.
 	NewTokenSource func(context.Context, *oauth2.Config, *oauth2.Token) (oauth2.TokenSource, error)
 
 	// InitialTokenSource is an optional field that can be set to inject the
@@ -767,7 +769,7 @@ func (h *AuthorizationCodeHandler) exchangeAuthorizationCode(ctx context.Context
 			// authorization.
 			ts = oauth2.StaticTokenSource(token)
 		} else {
-			ts = cfg.TokenSource(refreshCtx, token)
+			ts = oauth2.ReuseTokenSource(token, newTokenRefresher(refreshCtx, cfg, token.RefreshToken, resourceURL))
 		}
 	} else {
 		var err error
@@ -780,6 +782,45 @@ func (h *AuthorizationCodeHandler) exchangeAuthorizationCode(ctx context.Context
 	h.tokenSource = ts
 	h.mu.Unlock()
 	return nil
+}
+
+// tokenRefresher is the token source of [oauth2.Config.TokenSource], except
+// that its refresh requests also carry the resource parameter ([RFC 8707]),
+// which the MCP authorization spec requires in every token request.
+// [oauth2.Config] has no way to add a parameter to a refresh request, but
+// [clientcredentials.Config] accepts any, including another grant_type.
+//
+// It is not safe for concurrent use: wrap it in [oauth2.ReuseTokenSource].
+//
+// [RFC 8707]: https://www.rfc-editor.org/rfc/rfc8707
+type tokenRefresher struct {
+	ctx context.Context
+	cfg *clientcredentials.Config
+}
+
+func newTokenRefresher(ctx context.Context, cfg *oauth2.Config, refreshToken, resourceURL string) *tokenRefresher {
+	return &tokenRefresher{ctx: ctx, cfg: &clientcredentials.Config{
+		ClientID:     cfg.ClientID,
+		ClientSecret: cfg.ClientSecret,
+		TokenURL:     cfg.Endpoint.TokenURL,
+		AuthStyle:    cfg.Endpoint.AuthStyle,
+		EndpointParams: url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {refreshToken},
+			"resource":      {resourceURL},
+		},
+	}}
+}
+
+func (r *tokenRefresher) Token() (*oauth2.Token, error) {
+	token, err := r.cfg.Token(r.ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The server may have rotated the refresh token. If it sent none,
+	// token.RefreshToken is the one just used.
+	r.cfg.EndpointParams.Set("refresh_token", token.RefreshToken)
+	return token, nil
 }
 
 // updateGrantedScopes updates the granted scopes based on the token source and requested scopes.

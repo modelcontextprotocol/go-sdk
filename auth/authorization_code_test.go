@@ -1977,3 +1977,56 @@ func TestResourceMetadataURLFromChallengesFallsBackToOtherSchemes(t *testing.T) 
 		t.Errorf("resourceMetadataURLFromChallenges() = %q, want %q", got, want)
 	}
 }
+
+// TestAuthorize_RefreshIncludesResource verifies that refreshing the access
+// token sends the resource parameter, like the authorization code request. The
+// MCP authorization spec requires it in every token request, whether or not
+// the authorization server supports it.
+func TestAuthorize_RefreshIncludesResource(t *testing.T) {
+	const resource = "https://mcp.example.com/mcp"
+	var forms []url.Values
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		forms = append(forms, r.PostForm)
+		w.Header().Set("Content-Type", "application/json")
+		// expires_in is below oauth2's 10s expiry delta, so each use of the
+		// token source refreshes. The refresh token is rotated every time.
+		fmt.Fprintf(w, `{"access_token":"access-%[1]d","token_type":"Bearer","expires_in":1,"refresh_token":"refresh-%[1]d"}`, len(forms))
+	}))
+	t.Cleanup(tokenServer.Close)
+
+	handler, err := NewAuthorizationCodeHandler(validConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &oauth2.Config{
+		ClientID:    "test_client_id",
+		Endpoint:    oauth2.Endpoint{TokenURL: tokenServer.URL, AuthStyle: oauth2.AuthStyleInParams},
+		RedirectURL: "https://example.com/callback",
+	}
+	res := &authResult{AuthorizationResult: &AuthorizationResult{Code: "code"}, usedCodeVerifier: "verifier"}
+	if err := handler.exchangeAuthorizationCode(t.Context(), cfg, res, resource); err != nil {
+		t.Fatal(err)
+	}
+	ts, err := handler.TokenSource(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		if _, err := ts.Token(); err != nil {
+			t.Fatalf("refresh %d failed: %v", i, err)
+		}
+		got := forms[len(forms)-1]
+		want := url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {fmt.Sprintf("refresh-%d", i)},
+			"client_id":     {"test_client_id"},
+			"resource":      {resource},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("refresh request %d mismatch (-want +got):\n%s", i, diff)
+		}
+	}
+}
