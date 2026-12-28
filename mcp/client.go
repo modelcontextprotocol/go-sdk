@@ -40,6 +40,9 @@ type Client struct {
 	// serverMethodInfos) plus any custom methods registered via
 	// [AddSendingCustomMethod].
 	sendMethods map[string]methodInfo
+	// receiveMethods is the per-client map of methods this client may receive
+	// from a server, from clientMethodInfos (or clientMethodInfosLegacyParams).
+	receiveMethods map[string]methodInfo
 }
 
 // NewClient creates a new [Client].
@@ -66,8 +69,12 @@ func NewClient(impl *Implementation, options *ClientOptions) *Client {
 		opts.Logger = ensureLogger(nil)
 	}
 
-	sendMethods := make(map[string]methodInfo, len(serverMethodInfos))
-	maps.Copy(sendMethods, serverMethodInfos)
+	sendMethods := maps.Clone(serverMethodInfos)
+	baseReceiveMethods := clientMethodInfos
+	if allowmissingclientparams == "1" {
+		baseReceiveMethods = clientMethodInfosLegacyParams
+	}
+	receiveMethods := maps.Clone(baseReceiveMethods)
 
 	c := &Client{
 		impl:                    impl,
@@ -76,6 +83,7 @@ func NewClient(impl *Implementation, options *ClientOptions) *Client {
 		sendingMethodHandler_:   defaultSendingMethodHandler,
 		receivingMethodHandler_: defaultReceivingMethodHandler[*ClientSession],
 		sendMethods:             sendMethods,
+		receiveMethods:          receiveMethods,
 	}
 	if opts.MultiRoundTrip == nil || !opts.MultiRoundTrip.Disabled {
 		c.AddSendingMiddleware(clientMultiRoundTripMiddleware())
@@ -1122,10 +1130,9 @@ func (cs *ClientSession) sendingMethodInfos() map[string]methodInfo {
 }
 
 func (cs *ClientSession) receivingMethodInfos() map[string]methodInfo {
-	if allowmissingclientparams == "1" {
-		return clientMethodInfosLegacyParams
-	}
-	return clientMethodInfos
+	cs.client.mu.Lock()
+	defer cs.client.mu.Unlock()
+	return cs.client.receiveMethods
 }
 
 func (cs *ClientSession) handle(ctx context.Context, req *jsonrpc.Request) (any, error) {

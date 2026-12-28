@@ -20,7 +20,6 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -148,7 +147,7 @@ func defaultSendingMethodHandler(ctx context.Context, method string, req Request
 		params = initParams.toV2()
 	}
 	// Notifications don't have results.
-	if strings.HasPrefix(method, "notifications/") {
+	if info.flags&notification != 0 {
 		err := req.GetSession().getConn().Notify(ctx, method, params)
 		if errors.Is(err, jsonrpc2.ErrConnClosing) {
 			if cause := withoutClosingErrors(err); cause != nil {
