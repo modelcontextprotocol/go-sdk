@@ -52,7 +52,9 @@ func getJSON[T any](ctx context.Context, c *http.Client, url string, limit int64
 	if err != nil {
 		return nil, err
 	}
-	res, err := newDiscoveryClient(c).Do(req)
+	client, cleanup := newDiscoveryClient(c)
+	defer cleanup()
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -144,12 +146,20 @@ func checkHTTPSOrLoopback(addr string) error {
 	return nil
 }
 
-func newDiscoveryClient(c *http.Client) *http.Client {
+func newDiscoveryClient(c *http.Client) (*http.Client, func()) {
 	transport := defaultDiscoveryTransport()
+	cleanup := func() {}
 	if c != nil && c.Transport != nil {
 		// a caller that has taken over dialing or TLS opts out of the checks
 		if t, ok := c.Transport.(*http.Transport); ok && t.DialContext == nil && t.DialTLSContext == nil {
 			transport = newDiscoveryTransport(t)
+			if cloned, ok := transport.(*http.Transport); ok && cloned != t {
+				// The cloned transport is single-use. DisableKeepAlives ensures
+				// HTTP/2 connections close once a canceled stream finishes
+				// cleanup, even if CloseIdleConnections ran beforehand.
+				cloned.DisableKeepAlives = true
+				cleanup = cloned.CloseIdleConnections
+			}
 		} else {
 			transport = c.Transport
 		}
@@ -174,7 +184,7 @@ func newDiscoveryClient(c *http.Client) *http.Client {
 		discoveryClient.Timeout = c.Timeout
 		discoveryClient.Jar = c.Jar
 	}
-	return discoveryClient
+	return discoveryClient, cleanup
 }
 
 // newDiscoveryTransport creates an http.RoundTripper with extra protections enabled,
