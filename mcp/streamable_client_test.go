@@ -1181,17 +1181,17 @@ func TestStreamableClientOAuth_401(t *testing.T) {
 	}
 }
 
-// TestStreamableClientOAuth_DiscoverUnauthorized_NoFallback is a regression
-// test for #1423: an authorization failure on server/discover must not fall
-// back to initialize, which would run the authorization flow a second time.
-func TestStreamableClientOAuth_DiscoverUnauthorized_NoFallback(t *testing.T) {
+// A failed Authorize ends the handshake. If only the token is rejected,
+// initialize still gets a chance, but it must not prompt again (#1423).
+func TestStreamableClientOAuth_DiscoverUnauthorized(t *testing.T) {
 	tests := []struct {
 		name         string
 		authorizeErr error
 		wantErr      string
+		wantMethods  []string
 	}{
-		{"authorize fails", errors.New("access_denied: user declined consent"), "access_denied"},
-		{"token still rejected", nil, "Unauthorized"},
+		{"authorize fails", errors.New("access_denied: user declined consent"), "access_denied", []string{methodDiscover}},
+		{"token still rejected", nil, "Unauthorized", []string{methodDiscover, methodDiscover, methodInitialize}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1232,9 +1232,6 @@ func TestStreamableClientOAuth_DiscoverUnauthorized_NoFallback(t *testing.T) {
 			if !strings.Contains(err.Error(), test.wantErr) {
 				t.Errorf("client.Connect() error = %v, want it to contain %q", err, test.wantErr)
 			}
-			if strings.Contains(err.Error(), methodInitialize) {
-				t.Errorf("client.Connect() error = %v, want no mention of %q", err, methodInitialize)
-			}
 			if test.authorizeErr != nil && !errors.Is(err, test.authorizeErr) {
 				t.Errorf("client.Connect() error = %v, want it to wrap %v", err, test.authorizeErr)
 			}
@@ -1243,65 +1240,74 @@ func TestStreamableClientOAuth_DiscoverUnauthorized_NoFallback(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if slices.Contains(methods, methodInitialize) {
-				t.Errorf("server received %v, want no %q", methods, methodInitialize)
+			if !slices.Equal(methods, test.wantMethods) {
+				t.Errorf("server received %v, want %v", methods, test.wantMethods)
 			}
 		})
 	}
 }
 
-// TestStreamableClientOAuth_LegacyServerAuthorizedFallback verifies that a
-// legacy server behind authorization still connects through initialize, with
-// a single authorization.
 func TestStreamableClientOAuth_LegacyServerAuthorizedFallback(t *testing.T) {
-	fake := &fakeStreamableServer{
-		t: t,
-		responses: fakeResponses{
-			{"POST", "", methodInitialize, ""}: {
-				header: header{
-					"Content-Type":  "application/json",
-					sessionIDHeader: "123",
-				},
-				responseFunc: func(r *jsonrpc.Request) (string, int) {
-					return jsonBody(t, &jsonrpc.Response{ID: r.ID, Result: mustMarshal(initResult)}), http.StatusOK
-				},
-			},
-			{"POST", "123", notificationInitialized, ""}: {
-				status:              http.StatusAccepted,
-				wantProtocolVersion: protocolVersion20251125,
-			},
-			{"GET", "123", "", ""}: {
-				header:   header{"Content-Type": "text/event-stream"},
-				optional: true,
-			},
-			{"DELETE", "123", "", ""}: {optional: true},
-		},
-	}
-	verifier := func(ctx context.Context, token string, req *http.Request) (*auth.TokenInfo, error) {
-		if token != "test-token" {
-			return nil, auth.ErrInvalidToken
+	for _, status := range []int{0, http.StatusUnauthorized, http.StatusForbidden} {
+		name := "method not found"
+		if status != 0 {
+			name = http.StatusText(status)
 		}
-		return &auth.TokenInfo{Expiration: time.Now().Add(time.Hour)}, nil
-	}
-	httpServer := httptest.NewServer(auth.RequireBearerToken(verifier, nil)(fake))
-	defer httpServer.Close()
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeStreamableServer{
+				t: t,
+				responses: fakeResponses{
+					{"POST", "", methodInitialize, ""}: {
+						header: header{
+							"Content-Type":  "application/json",
+							sessionIDHeader: "123",
+						},
+						responseFunc: func(r *jsonrpc.Request) (string, int) {
+							return jsonBody(t, &jsonrpc.Response{ID: r.ID, Result: mustMarshal(initResult)}), http.StatusOK
+						},
+					},
+					{"POST", "123", notificationInitialized, ""}: {
+						status:              http.StatusAccepted,
+						wantProtocolVersion: protocolVersion20251125,
+					},
+					{"GET", "123", "", ""}: {
+						header:   header{"Content-Type": "text/event-stream"},
+						optional: true,
+					},
+					{"DELETE", "123", "", ""}: {optional: true},
+				},
+			}
+			// A gateway may authorize initialize but not server/discover.
+			if status != 0 {
+				fake.responses[streamableRequestKey{"POST", "", methodDiscover, ""}] = &streamableResponse{status: status}
+			}
+			verifier := func(ctx context.Context, token string, req *http.Request) (*auth.TokenInfo, error) {
+				if token != "test-token" {
+					return nil, auth.ErrInvalidToken
+				}
+				return &auth.TokenInfo{Expiration: time.Now().Add(time.Hour)}, nil
+			}
+			httpServer := httptest.NewServer(auth.RequireBearerToken(verifier, nil)(fake))
+			defer httpServer.Close()
 
-	oauthHandler := &mockOAuthHandler{authorizedToken: &oauth2.Token{AccessToken: "test-token"}}
-	transport := &StreamableClientTransport{
-		Endpoint:     httpServer.URL,
-		OAuthHandler: oauthHandler,
-	}
-	client := NewClient(testImpl, nil)
-	session, err := client.Connect(context.Background(), transport, nil)
-	if err != nil {
-		t.Fatalf("client.Connect() failed: %v", err)
-	}
-	defer session.Close()
-	if got := session.InitializeResult().ProtocolVersion; got != protocolVersion20251125 {
-		t.Errorf("InitializeResult.ProtocolVersion = %q, want %q (initialize fallback)", got, protocolVersion20251125)
-	}
-	if got := oauthHandler.calls(); got != 1 {
-		t.Errorf("Authorize called %d times, want 1", got)
+			oauthHandler := &mockOAuthHandler{authorizedToken: &oauth2.Token{AccessToken: "test-token"}}
+			transport := &StreamableClientTransport{
+				Endpoint:     httpServer.URL,
+				OAuthHandler: oauthHandler,
+			}
+			client := NewClient(testImpl, nil)
+			session, err := client.Connect(context.Background(), transport, nil)
+			if err != nil {
+				t.Fatalf("client.Connect() failed: %v", err)
+			}
+			defer session.Close()
+			if got := session.InitializeResult().ProtocolVersion; got != protocolVersion20251125 {
+				t.Errorf("InitializeResult.ProtocolVersion = %q, want %q (initialize fallback)", got, protocolVersion20251125)
+			}
+			if got := oauthHandler.calls(); got != 1 {
+				t.Errorf("Authorize called %d times, want 1", got)
+			}
+		})
 	}
 }
 

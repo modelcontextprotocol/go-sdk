@@ -2620,7 +2620,9 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 		return err
 	}
 
-	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && c.oauthHandler != nil {
+	challenged := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+	attempted, _ := ctx.Value(connectAuthAttemptKey{}).(*atomic.Bool)
+	if challenged && c.oauthHandler != nil && (attempted == nil || !attempted.Swap(true)) {
 		if err := c.oauthHandler.Authorize(ctx, req, resp); err != nil {
 			// If the caller's context was cancelled while we were running the
 			// authorization flow, treat the connection as failed so subsequent
@@ -2651,9 +2653,6 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 	}
 
 	if err := c.checkResponse(ctx, requestSummary, resp); err != nil {
-		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && c.oauthHandler != nil {
-			err = fmt.Errorf("%w: %w", err, errAuthorizationFailed)
-		}
 		if (requestMethod == methodDiscover || requestMethod == methodSubscriptionsListen) && !errors.Is(err, jsonrpc2.ErrRejected) {
 			// Wrap the discover or subscriptions/listen failure with ErrRejected so
 			// the jsonrpc2 layer doesn't set writeErr, which would break the connection
@@ -2878,9 +2877,9 @@ func (c *streamableClientConn) handleSSE(ctx context.Context, requestSummary str
 	}
 }
 
-// errAuthorizationFailed marks a request that is still unauthorized after the
-// OAuthHandler ran, either because Authorize failed or because the server
-// rejected the resulting credentials.
+type connectAuthAttemptKey struct{}
+
+// errAuthorizationFailed marks an error returned by OAuthHandler.Authorize.
 var errAuthorizationFailed = errors.New("authorization failed")
 
 // checkResponse checks the status code of the provided response, and
