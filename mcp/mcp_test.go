@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -5072,6 +5073,39 @@ func TestCustomMethods(t *testing.T) {
 		ctx, cs, "acme/unregistered", &searchParams{Query: "x"}); err == nil {
 		t.Error("CallCustomMethod: expected error for unregistered method, got nil")
 	}
+
+	t.Run("non-notifications prefix notification flag", func(t *testing.T) {
+		const method = "com.example/notify"
+		got := make(chan string, 1)
+		typed := typedServerMethodHandler[*searchParams, *emptyResult](func(ctx context.Context, req *ServerRequest[*searchParams]) (*emptyResult, error) {
+			if req.ID.IsValid() {
+				t.Errorf("notification %q unexpectedly carried request ID %v", method, req.ID)
+			}
+			got <- req.Params.Query
+			return nil, nil
+		})
+		s.mu.Lock()
+		s.receiveMethods = maps.Clone(s.receiveMethods)
+		s.receiveMethods[method] = newServerMethodInfo(typed, notification)
+		s.mu.Unlock()
+
+		c.mu.Lock()
+		c.sendMethods = maps.Clone(c.sendMethods)
+		c.sendMethods[method] = methodInfo{flags: notification}
+		c.mu.Unlock()
+
+		if err := handleNotify(ctx, method, newClientRequest(cs, &searchParams{Query: "ping"})); err != nil {
+			t.Fatalf("handleNotify(%q) error: %v", method, err)
+		}
+		select {
+		case q := <-got:
+			if q != "ping" {
+				t.Errorf("notification query = %q, want %q", q, "ping")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for notification %q", method)
+		}
+	})
 }
 
 func TestAddCustomMethodRejectsStandardMethods(t *testing.T) {
@@ -5415,19 +5449,38 @@ func TestResourceSubscriptions_GenGuard(t *testing.T) {
 }
 
 func TestCustomMethodRegistrationPreservesReaders(t *testing.T) {
-	c := NewClient(testImpl, nil)
-	session := &ClientSession{client: c}
-	before := session.sendingMethodInfos()
 	const method = "example/custom"
-	if err := AddSendingCustomMethod[*ListToolsParams, *ListToolsResult](c, method); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := before[method]; ok {
-		t.Fatal("registration changed a previously returned method map")
-	}
-	if _, ok := session.sendingMethodInfos()[method]; !ok {
-		t.Fatal("new reader did not see the registration")
-	}
+
+	t.Run("client", func(t *testing.T) {
+		c := NewClient(testImpl, nil)
+		session := &ClientSession{client: c}
+		before := session.sendingMethodInfos()
+		if err := AddSendingCustomMethod[*ListToolsParams, *ListToolsResult](c, method); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := before[method]; ok {
+			t.Fatal("registration changed a previously returned method map")
+		}
+		if _, ok := session.sendingMethodInfos()[method]; !ok {
+			t.Fatal("new reader did not see the registration")
+		}
+	})
+
+	t.Run("server", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		before := s.receivingMethodInfos()
+		if err := AddReceivingCustomMethod(s, method, func(context.Context, *ServerSession, *ListToolsParams) (*ListToolsResult, error) {
+			return &ListToolsResult{}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := before[method]; ok {
+			t.Fatal("registration changed a previously returned method map")
+		}
+		if _, ok := s.receivingMethodInfos()[method]; !ok {
+			t.Fatal("new reader did not see the registration")
+		}
+	})
 }
 
 // TestNotificationHandlerCancelledOnDisconnect verifies that a notification
