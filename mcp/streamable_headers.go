@@ -523,7 +523,7 @@ func validateMcpHeaders(header http.Header, msg jsonrpc.Message, toolLookup func
 
 		if msg.Method == "tools/call" && toolLookup != nil {
 			if st, ok := toolLookup(nameInBody); ok && st != nil {
-				if err := validateParamHeaders(header, msg, st.tool); err != nil {
+				if err := validateParamBindings(header, msg, st.paramHeaderBindings()); err != nil {
 					return err
 				}
 			}
@@ -533,7 +533,12 @@ func validateMcpHeaders(header http.Header, msg jsonrpc.Message, toolLookup func
 }
 
 func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) error {
-	paramHeaders := extractParamHeaderAnnotations(tool)
+	return validateParamBindings(header, msg, extractParamHeaderAnnotations(tool))
+}
+
+// validateParamBindings checks the Mcp-Param headers of a tools/call request
+// against a tool's x-mcp-header bindings.
+func validateParamBindings(header http.Header, msg *jsonrpc.Request, paramHeaders []paramHeaderBinding) error {
 	if len(paramHeaders) == 0 {
 		return nil
 	}
