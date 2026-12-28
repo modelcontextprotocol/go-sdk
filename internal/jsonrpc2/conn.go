@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -720,11 +721,25 @@ func (c *Connection) handleAsync() {
 		ctx := context.WithValue(req.ctx, asyncKey, releaser)
 		go func() {
 			defer releaser.release(true)
+			growStack()
 			result, err := c.handler.Handle(ctx, req.Request)
 			c.processResult(c.handler, req, result, err)
 		}()
 		<-releaser.ch
 	}
+}
+
+// growStack grows the stack of the calling goroutine to 16 KiB, which is enough
+// to handle a typical tool call.
+//
+// A goroutine usually starts with 2 KiB, and the runtime copies its stack to one
+// of twice the size each time it is full. Growing it once, while it is almost
+// empty, is much cheaper than growing it step by step deep inside a handler.
+//
+//go:noinline
+func growStack() {
+	var frame [12 << 10]byte // does not fit in 8 KiB
+	runtime.KeepAlive(&frame)
 }
 
 // processResult processes the result of a request and, if appropriate, sends a response.
