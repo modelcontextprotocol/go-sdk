@@ -2660,6 +2660,7 @@ func AddReceivingCustomRequestHandler[P paramsPtr[T], R Result, T any](s *Server
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.receiveMethods = maps.Clone(s.receiveMethods)
 	s.receiveMethods[method] = newServerMethodInfo(typed, missingParamsOK)
 	return nil
 }
