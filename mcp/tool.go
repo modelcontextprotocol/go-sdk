@@ -8,6 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -95,7 +98,7 @@ func applySchema(data json.RawMessage, resolved *jsonschema.Resolved, forOutput 
 	if !forOutput {
 		v := make(map[string]any)
 		if len(data) > 0 {
-			if err := internaljson.Unmarshal(data, &v); err != nil {
+			if err := internaljson.UnmarshalUseNumber(data, &v); err != nil {
 				return nil, fmt.Errorf("unmarshaling arguments: %w", err)
 			}
 		}
@@ -107,7 +110,7 @@ func applySchema(data json.RawMessage, resolved *jsonschema.Resolved, forOutput 
 		unmarshaled = v
 	} else {
 		if len(data) > 0 {
-			if err := internaljson.Unmarshal(data, &unmarshaled); err != nil {
+			if err := internaljson.UnmarshalUseNumber(data, &unmarshaled); err != nil {
 				return nil, fmt.Errorf("unmarshaling output: %w", err)
 			}
 		}
@@ -131,7 +134,11 @@ func applySchema(data json.RawMessage, resolved *jsonschema.Resolved, forOutput 
 		appliedDefaults = true
 	}
 
-	if err := resolved.Validate(&unmarshaled); err != nil {
+	instance, err := validationInstance(unmarshaled, !forOutput)
+	if err != nil {
+		return nil, err
+	}
+	if err := resolved.Validate(&instance); err != nil {
 		return nil, err
 	}
 
@@ -144,6 +151,92 @@ func applySchema(data json.RawMessage, resolved *jsonschema.Resolved, forOutput 
 		return nil, fmt.Errorf("marshalling with defaults: %v", err)
 	}
 	return out, nil
+}
+
+// validationInstance returns a copy of v, a value decoded with UseNumber, that
+// jsonschema can validate. jsonschema treats a json.Number as a string, so each
+// one is replaced by an int64 or uint64 if it is an integer in range, keeping
+// validation exact, and by a float64 otherwise.
+//
+// When normalizeInts is true, exact-integer json.Number values in v (such as
+// 3.0 or 1e2) are rewritten in place to int64 or uint64 so Go's JSON decoder
+// can unmarshal them into integer struct fields.
+func validationInstance(v any, normalizeInts bool) (any, error) {
+	switch v := v.(type) {
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return i, nil
+		}
+		if u, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
+			return u, nil
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return nil, fmt.Errorf("number %s cannot be represented as a float64", v)
+		}
+		if n, ok := exactInteger(v, f); ok {
+			return n, nil
+		}
+		return f, nil
+	case map[string]any:
+		m := make(map[string]any, len(v))
+		for k, e := range v {
+			c, err := validationInstance(e, normalizeInts)
+			if err != nil {
+				return nil, err
+			}
+			if normalizeInts {
+				switch c.(type) {
+				case int64, uint64:
+					v[k] = c
+				}
+			}
+			m[k] = c
+		}
+		return m, nil
+	case []any:
+		s := make([]any, len(v))
+		for i, e := range v {
+			c, err := validationInstance(e, normalizeInts)
+			if err != nil {
+				return nil, err
+			}
+			if normalizeInts {
+				switch c.(type) {
+				case int64, uint64:
+					v[i] = c
+				}
+			}
+			s[i] = c
+		}
+		return s, nil
+	default:
+		return v, nil
+	}
+}
+
+func exactInteger(v json.Number, f float64) (any, bool) {
+	s := v.String()
+	if f != math.Trunc(f) || math.Abs(f) > math.MaxUint64 || len(s) > 64 {
+		return nil, false
+	}
+	if f == 0 {
+		mant, _, _ := strings.Cut(strings.ToLower(s), "e")
+		if strings.Trim(mant, "-.0") != "" {
+			return nil, false
+		}
+		return int64(0), true
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() {
+		return nil, false
+	}
+	if n := r.Num(); n.IsInt64() {
+		return n.Int64(), true
+	} else if n.IsUint64() {
+		return n.Uint64(), true
+	}
+	return nil, false
 }
 
 // isObjectJSON reports whether data is a JSON object (i.e., starts with '{'

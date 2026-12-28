@@ -110,6 +110,7 @@ type Challenge struct {
 	Scheme string
 	// Params is a map of authentication parameters.
 	// Keys are case-insensitive. Parsed keys are always lower-case.
+	// A challenge that carries a token68 instead of parameters has no Params.
 	Params map[string]string
 }
 
@@ -135,13 +136,24 @@ func GetProtectedResourceMetadata(ctx context.Context, metadataURL, resourceURL 
 	if prm.Resource != resourceURL {
 		return nil, fmt.Errorf("got metadata resource %q, want %q", prm.Resource, resourceURL)
 	}
-	// Validate the authorization server URLs to prevent XSS attacks (see #526).
 	for i, u := range prm.AuthorizationServers {
-		if err := checkURLScheme(u); err != nil {
-			return nil, fmt.Errorf("authorization_servers[%d]: %v", i, err)
-		}
 		if err := checkHTTPSOrLoopback(u); err != nil {
 			return nil, fmt.Errorf("authorization_servers[%d]: %v", i, err)
+		}
+	}
+	if err := checkHTTPSOrLoopback(prm.JWKSURI); err != nil {
+		return nil, fmt.Errorf("jwks_uri: %v", err)
+	}
+	for _, u := range []struct {
+		name  string
+		value string
+	}{
+		{"resource_documentation", prm.ResourceDocumentation},
+		{"resource_policy_uri", prm.ResourcePolicyURI},
+		{"resource_tos_uri", prm.ResourceTOSURI},
+	} {
+		if err := checkHTTPOrHTTPS(u.value); err != nil {
+			return nil, fmt.Errorf("%s: %v", u.name, err)
 		}
 	}
 	return prm, nil
@@ -255,6 +267,11 @@ func parseSingleChallenge(s string) (Challenge, error) {
 	if !found {
 		return c, nil
 	}
+	if isToken68(strings.TrimSpace(paramsStr)) {
+		// The challenge carries a token68 (for example, Negotiate with a
+		// SPNEGO token) rather than auth-params. It has no parameters.
+		return c, nil
+	}
 
 	params := make(map[string]string)
 	paramsStr = trimEmptyListElements(paramsStr)
@@ -338,4 +355,23 @@ func trimEmptyListElements(s string) string {
 	return strings.TrimLeftFunc(s, func(r rune) bool {
 		return r == ',' || unicode.IsSpace(r)
 	})
+}
+
+// isToken68 reports whether s is a token68 (RFC 9110, section 11.2):
+//
+//	token68 = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="
+func isToken68(s string) bool {
+	body := strings.TrimRight(s, "=")
+	if body == "" {
+		return false
+	}
+	for _, r := range body {
+		switch {
+		case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9':
+		case strings.ContainsRune("-._~+/", r):
+		default:
+			return false
+		}
+	}
+	return true
 }

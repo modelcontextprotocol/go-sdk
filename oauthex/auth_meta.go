@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/internal/authutil"
 )
@@ -132,9 +131,9 @@ type AuthServerMeta struct {
 //   - The metadataURL must use HTTPS or be a local address.
 //   - The Issuer field is checked against metadataURL.Issuer.
 //
-// It also verifies that the authorization server supports PKCE with the S256
-// code challenge method, which is the one this SDK's clients use, and that the
-// URLs in the metadata don't use dangerous schemes.
+// It also verifies that the URLs in the metadata don't use dangerous schemes.
+// It does not check for PKCE support, which only the authorization code flow
+// needs: the SDK's authorization code clients check it themselves.
 //
 // It returns an error if the request fails with a non-4xx status code or the fetched
 // metadata doesn't pass security validations.
@@ -160,13 +159,6 @@ func GetAuthServerMeta(ctx context.Context, metadataURL, issuer string, c *http.
 		return nil, fmt.Errorf("metadata issuer %q does not match issuer URL %q", asm.Issuer, issuer)
 	}
 
-	if len(asm.CodeChallengeMethodsSupported) == 0 {
-		return nil, fmt.Errorf("authorization server at %s does not implement PKCE", issuer)
-	}
-	if !slices.Contains(asm.CodeChallengeMethodsSupported, "S256") {
-		return nil, fmt.Errorf("authorization server at %s does not support the S256 PKCE method", issuer)
-	}
-
 	// Validate endpoint URLs to prevent XSS attacks (see #526).
 	if err := validateAuthServerMetaURLs(asm); err != nil {
 		return nil, err
@@ -175,12 +167,11 @@ func GetAuthServerMeta(ctx context.Context, metadataURL, issuer string, c *http.
 	return asm, nil
 }
 
-// validateAuthServerMetaURLs validates all URL fields in AuthServerMeta
-// to ensure they don't use dangerous schemes that could enable XSS attacks.
-// It also validates that URLs likely to be called by the client use
-// HTTPS or are loopback addresses.
+// validateAuthServerMetaURLs validates all URL fields in AuthServerMeta.
+// OAuth endpoint URLs must use HTTPS (or HTTP on a loopback host), and
+// documentation and policy URLs must use HTTP or HTTPS.
 func validateAuthServerMetaURLs(asm *AuthServerMeta) error {
-	urls := []struct {
+	endpointURLs := []struct {
 		name  string
 		value string
 	}{
@@ -188,31 +179,27 @@ func validateAuthServerMetaURLs(asm *AuthServerMeta) error {
 		{"token_endpoint", asm.TokenEndpoint},
 		{"jwks_uri", asm.JWKSURI},
 		{"registration_endpoint", asm.RegistrationEndpoint},
-		{"service_documentation", asm.ServiceDocumentation},
-		{"op_policy_uri", asm.OpPolicyURI},
-		{"op_tos_uri", asm.OpTOSURI},
 		{"revocation_endpoint", asm.RevocationEndpoint},
 		{"introspection_endpoint", asm.IntrospectionEndpoint},
 	}
 
-	for _, u := range urls {
-		if err := checkURLScheme(u.value); err != nil {
+	for _, u := range endpointURLs {
+		if err := checkHTTPSOrLoopback(u.value); err != nil {
 			return fmt.Errorf("%s: %w", u.name, err)
 		}
 	}
 
-	urls = []struct {
+	docURLs := []struct {
 		name  string
 		value string
 	}{
-		{"authorization_endpoint", asm.AuthorizationEndpoint},
-		{"token_endpoint", asm.TokenEndpoint},
-		{"registration_endpoint", asm.RegistrationEndpoint},
-		{"introspection_endpoint", asm.IntrospectionEndpoint},
+		{"service_documentation", asm.ServiceDocumentation},
+		{"op_policy_uri", asm.OpPolicyURI},
+		{"op_tos_uri", asm.OpTOSURI},
 	}
 
-	for _, u := range urls {
-		if err := checkHTTPSOrLoopback(u.value); err != nil {
+	for _, u := range docURLs {
+		if err := checkHTTPOrHTTPS(u.value); err != nil {
 			return fmt.Errorf("%s: %w", u.name, err)
 		}
 	}

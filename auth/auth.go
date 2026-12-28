@@ -35,9 +35,25 @@ var ErrInvalidToken = errors.New("invalid token")
 // The error that a TokenVerifier should return for OAuth-specific protocol errors.
 var ErrOAuth = errors.New("oauth error")
 
+// The error that a TokenVerifier should return when the token is valid but the
+// resource server must refuse the request, for example because the token was
+// issued to a client the server does not serve, or it lacks a permission that
+// is not a scope. RequireBearerToken answers it with 403 Forbidden and no OAuth
+// error code in the WWW-Authenticate challenge, so a client does not start a
+// step-up authorization flow for a token that would be refused the same way.
+// Any other verifier error is treated as a server failure and answered with 500.
+var ErrForbidden = errors.New("forbidden")
+
 // A TokenVerifier checks the validity of a bearer token, and extracts information
-// from it. If verification fails, it should return an error that unwraps to ErrInvalidToken.
+// from it. If verification fails, it should return an error that unwraps to
+// ErrInvalidToken when the token is invalid, to ErrForbidden when the token is
+// valid but the resource server must refuse it, or to ErrOAuth for an
+// OAuth-specific protocol error.
 // The HTTP request is provided in case verifying the token involves checking it.
+//
+// [RequireBearerToken] sends the text of an error that unwraps to
+// ErrInvalidToken, ErrForbidden or ErrOAuth to the client. Any other error
+// results in a 500 response whose body does not include the error.
 type TokenVerifier func(ctx context.Context, token string, req *http.Request) (*TokenInfo, error)
 
 // RequireBearerTokenOptions are options for [RequireBearerToken].
@@ -90,8 +106,9 @@ func TokenInfoFromContext(ctx context.Context) *TokenInfo {
 
 // RequireBearerToken returns a piece of middleware that verifies a bearer token using the verifier.
 // If verification succeeds, the [TokenInfo] is added to the request's context and the request proceeds.
-// If verification fails, the request fails with a 401 Unauthenticated, and the WWW-Authenticate header
-// is populated to enable [protected resource metadata].
+// If verification fails, the request fails with a 401 Unauthenticated or, when the verifier returns
+// [ErrForbidden], a 403 Forbidden, and the WWW-Authenticate header is populated to enable
+// [protected resource metadata].
 //
 // [protected resource metadata]: https://datatracker.ietf.org/doc/rfc9728
 func RequireBearerToken(verifier TokenVerifier, opts *RequireBearerTokenOptions) func(http.Handler) http.Handler {
@@ -99,23 +116,23 @@ func RequireBearerToken(verifier TokenVerifier, opts *RequireBearerTokenOptions)
 
 	return func(handler http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			tokenInfo, errmsg, code := verify(r, verifier, opts)
+			tokenInfo, errmsg, code, challengeErr := verify(r, verifier, opts)
 			if code != 0 {
 				if code == http.StatusUnauthorized || code == http.StatusForbidden {
+					var params []string
+					if challengeErr != "" {
+						params = append(params, fmt.Sprintf("error=%q", challengeErr))
+					}
 					if opts != nil {
-						var params []string
-						if code == http.StatusForbidden {
-							params = append(params, `error="insufficient_scope"`)
-						}
 						if opts.ResourceMetadataURL != "" {
 							params = append(params, fmt.Sprintf("resource_metadata=%q", opts.ResourceMetadataURL))
 						}
 						if len(opts.Scopes) > 0 {
 							params = append(params, fmt.Sprintf("scope=%q", strings.Join(opts.Scopes, " ")))
 						}
-						if len(params) > 0 {
-							w.Header().Add("WWW-Authenticate", "Bearer "+strings.Join(params, ", "))
-						}
+					}
+					if len(params) > 0 {
+						w.Header().Add("WWW-Authenticate", "Bearer "+strings.Join(params, ", "))
 					}
 				}
 				http.Error(w, errmsg, code)
@@ -127,27 +144,40 @@ func RequireBearerToken(verifier TokenVerifier, opts *RequireBearerTokenOptions)
 	}
 }
 
-func verify(req *http.Request, verifier TokenVerifier, opts *RequireBearerTokenOptions) (_ *TokenInfo, errmsg string, code int) {
+// verify checks the request's bearer token. On failure it returns the HTTP
+// status and, for 401 and 403 responses, the OAuth error code to include in
+// the WWW-Authenticate challenge (RFC 6750 §3.1).
+func verify(req *http.Request, verifier TokenVerifier, opts *RequireBearerTokenOptions) (_ *TokenInfo, errmsg string, code int, challengeErr string) {
 	// Extract bearer token.
 	authHeader := req.Header.Get("Authorization")
 	fields := strings.Fields(authHeader)
 	if len(fields) != 2 || strings.ToLower(fields[0]) != "bearer" {
-		return nil, "no bearer token", http.StatusUnauthorized
+		// RFC 6750 §3.1: a request without authentication information should not
+		// be answered with an error code.
+		return nil, "no bearer token", http.StatusUnauthorized, ""
 	}
 
 	// Verify the token and get information from it.
 	tokenInfo, err := verifier(req.Context(), fields[1], req)
 	if err != nil {
 		if errors.Is(err, ErrInvalidToken) {
-			return nil, err.Error(), http.StatusUnauthorized
+			return nil, err.Error(), http.StatusUnauthorized, "invalid_token"
+		}
+		if errors.Is(err, ErrForbidden) {
+			// No OAuth error code: "insufficient_scope" would make the
+			// authorization-code flow start step-up authorization, and a new
+			// token would be refused the same way.
+			return nil, err.Error(), http.StatusForbidden, ""
 		}
 		if errors.Is(err, ErrOAuth) {
-			return nil, err.Error(), http.StatusBadRequest
+			return nil, err.Error(), http.StatusBadRequest, ""
 		}
-		return nil, err.Error(), http.StatusInternalServerError
+		// The client is not authenticated, and the error may describe internal
+		// systems, such as an introspection endpoint the verifier could not reach.
+		return nil, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError, ""
 	}
 	if tokenInfo == nil {
-		return nil, "token validation failed", http.StatusInternalServerError
+		return nil, "token validation failed", http.StatusInternalServerError, ""
 	}
 
 	if opts == nil {
@@ -161,20 +191,20 @@ func verify(req *http.Request, verifier TokenVerifier, opts *RequireBearerTokenO
 	// as lacking scope (403), prompting it to ask for more scopes.
 	if tokenInfo.Expiration.IsZero() {
 		if !opts.AllowMissingExpiration {
-			return nil, "token missing expiration", http.StatusUnauthorized
+			return nil, "token missing expiration", http.StatusUnauthorized, "invalid_token"
 		}
 	} else if tokenInfo.Expiration.Add(opts.ClockSkew).Before(time.Now()) {
-		return nil, "token expired", http.StatusUnauthorized
+		return nil, "token expired", http.StatusUnauthorized, "invalid_token"
 	}
 
 	// Check scopes. All must be present.
 	// Note: quadratic, but N is small.
 	for _, s := range opts.Scopes {
 		if !slices.Contains(tokenInfo.Scopes, s) {
-			return nil, "insufficient scope", http.StatusForbidden
+			return nil, "insufficient scope", http.StatusForbidden, "insufficient_scope"
 		}
 	}
-	return tokenInfo, "", 0
+	return tokenInfo, "", 0, ""
 }
 
 // ProtectedResourceMetadataHandler returns an http.Handler that serves OAuth 2.0

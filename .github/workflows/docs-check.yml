@@ -5,8 +5,13 @@ on:
     paths:
       - 'internal/readme/**'
       - 'README.md'
+      - 'CONTRIBUTING.md'
       - 'internal/docs/**'
       - 'docs/**'
+      - '.github/workflows/docs-check.yml'
+      # Code that the *.src.md files %include into the generated docs.
+      - 'mcp/*_example_test.go'
+      - 'examples/server/completion/main.go'
 
 permissions:
   contents: read
@@ -16,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "^1.26"
       - name: Check out code

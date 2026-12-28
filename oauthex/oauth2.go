@@ -94,6 +94,30 @@ func checkURLScheme(u string) error {
 	return nil
 }
 
+// checkHTTPOrHTTPS ensures that addr (when non-empty) is an http or https URL
+// with a non-empty host.
+func checkHTTPOrHTTPS(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	u, err := url.Parse(addr)
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "http":
+	default:
+		return fmt.Errorf("URL %q has disallowed scheme %q", addr, u.Scheme)
+	}
+	if u.Opaque != "" || u.Host == "" {
+		return fmt.Errorf("URL %q must have a host", addr)
+	}
+	return nil
+}
+
+// checkHTTPSOrLoopback ensures that addr (when non-empty) uses https, or http
+// on a loopback host, has a non-empty host, and does not refer to a private or
+// reserved IP address.
 func checkHTTPSOrLoopback(addr string) error {
 	if addr == "" {
 		return nil
@@ -102,8 +126,17 @@ func checkHTTPSOrLoopback(addr string) error {
 	if err != nil {
 		return err
 	}
-	if !util.IsLoopback(u.Host) && u.Scheme != "https" {
-		return fmt.Errorf("URL %q does not use HTTPS or is not a loopback address", addr)
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if !util.IsLoopback(u.Host) {
+			return fmt.Errorf("URL %q does not use HTTPS or is not a loopback address", addr)
+		}
+	default:
+		return fmt.Errorf("URL %q has disallowed scheme %q", addr, u.Scheme)
+	}
+	if u.Opaque != "" || u.Host == "" {
+		return fmt.Errorf("URL %q must have a host", addr)
 	}
 	if ip, err := netip.ParseAddr(u.Hostname()); err == nil && util.IsPrivateOrReserved(ip) {
 		return fmt.Errorf("URL %q refers to a non-public address", addr)

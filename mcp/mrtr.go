@@ -70,11 +70,7 @@ func validateMultiRoundTripResult(logger *slog.Logger, res multiRoundTripRespons
 }
 
 func clientSupportsMultiRoundTrip(ss *ServerSession) bool {
-	protocolVersion := latestProtocolVersion
-	if iparams := ss.InitializeParams(); iparams != nil {
-		protocolVersion = iparams.ProtocolVersion
-	}
-	return protocolVersion >= protocolVersion20260728
+	return !ss.negotiatedLegacyProtocol()
 }
 
 func clientMultiRoundTripMiddleware() Middleware {
@@ -94,16 +90,15 @@ func clientMultiRoundTripMiddleware() Middleware {
 				if !ok {
 					return res, nil
 				}
-				reqMap := mrtrResult.inputRequests()
-				// An input-required result may carry only a requestState
-				// (SEP-2322 requires at least one of the two fields), so the
-				// result type, not the map alone, decides whether to retry.
-				if reqMap == nil && !mrtrResult.NeedsInput() {
+				// A complete result may include an empty inputRequests map,
+				// and an input-required result may carry only requestState.
+				if !mrtrResult.NeedsInput() {
 					if r, ok := res.(retriedResult); ok && retries > 1 && !res.isNil() {
 						r.markRetried()
 					}
 					return res, nil
 				}
+				reqMap := mrtrResult.inputRequests()
 				// A result with a requestState asks to continue, so it counts as
 				// a round, not as load shedding.
 				if len(reqMap) == 0 && mrtrResult.requestState() == "" {
@@ -226,6 +221,11 @@ func fulfillServerInputRequest(ctx context.Context, ss *ServerSession, ir InputR
 func createMessageParamsToWithTools(p *CreateMessageParams) *CreateMessageWithToolsParams {
 	var msgs []*SamplingMessageV2
 	for _, m := range p.Messages {
+		if m == nil {
+			// Keep the nil so the client rejects it as invalid params.
+			msgs = append(msgs, nil)
+			continue
+		}
 		msgs = append(msgs, &SamplingMessageV2{Content: []Content{m.Content}, Role: m.Role})
 	}
 	return &CreateMessageWithToolsParams{
@@ -281,12 +281,14 @@ func setMultiRoundTripRetryParams(method string, req Request, responses InputRes
 	}
 	switch s := req.GetSession().(type) {
 	case *ClientSession:
-		return newClientRequest(s, retryParams), nil
+		r := newClientRequest(s, retryParams)
+		r.ID = req.GetID()
+		return r, nil
 	case *ServerSession:
 		// Rebuild with the same constructor handleReceive uses: the
 		// receiving dispatch type-asserts on the request's concrete
-		// *ServerRequest[P] type, and Extra must carry over.
-		return s.receivingMethodInfos()[method].newRequest(s, retryParams, req.GetExtra()), nil
+		// *ServerRequest[P] type, and Extra and the request ID must carry over.
+		return s.receivingMethodInfos()[method].newRequest(s, retryParams, req.GetExtra(), req.GetID()), nil
 	default:
 		return nil, fmt.Errorf("multi-round-trip: unsupported session type %T", s)
 	}
@@ -315,16 +317,30 @@ func fulfillInputRequests(ctx context.Context, cs *ClientSession, requests Input
 }
 
 func fulfillInputRequest(ctx context.Context, cs *ClientSession, ir InputRequest) (InputResponse, error) {
+	var (
+		method string
+		params Params
+	)
 	switch p := ir.(type) {
 	case *ElicitParams:
-		return cs.client.elicit(ctx, newClientRequest(cs, p))
+		method, params = methodElicit, p
 	case *CreateMessageParams:
-		return cs.client.createMessage(ctx, &CreateMessageWithToolsRequest{Session: cs, Params: createMessageParamsToWithTools(p)})
+		method, params = methodCreateMessage, createMessageParamsToWithTools(p)
 	case *CreateMessageWithToolsParams:
-		return cs.client.createMessage(ctx, &CreateMessageWithToolsRequest{Session: cs, Params: p})
+		method, params = methodCreateMessage, p
 	case *ListRootsParams:
-		return cs.client.listRoots(ctx, newClientRequest(cs, p))
+		method, params = methodListRoots, p
 	default:
 		return nil, fmt.Errorf("unknown input request type: %T", ir)
 	}
+	req := cs.receivingMethodInfos()[method].newRequest(cs, params, nil, jsonrpc.ID{})
+	res, err := cs.receivingMethodHandler()(ctx, method, req)
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := res.(InputResponse)
+	if !ok {
+		return nil, fmt.Errorf("%s: result of type %T is not an input response", method, res)
+	}
+	return resp, nil
 }

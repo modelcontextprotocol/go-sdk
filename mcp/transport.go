@@ -70,6 +70,14 @@ type ProtocolVersionSupporter interface {
 }
 
 // A Connection is a logical bidirectional JSON-RPC connection.
+//
+// A wrapper around a Connection should implement
+//
+//	Unwrap() Connection
+//
+// returning the connection it wraps. This lets the SDK notify the underlying
+// connection of session changes and cancellations. Read, Write, and Close
+// are still called on the wrapper.
 type Connection interface {
 	// Read reads the next message to process off the connection.
 	//
@@ -93,6 +101,21 @@ type Connection interface {
 	SessionID() string
 }
 
+// unwrapConn returns the first connection in the wrapper chain that implements T.
+func unwrapConn[T any](conn Connection) (T, bool) {
+	for {
+		switch c := conn.(type) {
+		case T:
+			return c, true
+		case interface{ Unwrap() Connection }:
+			conn = c.Unwrap()
+		default:
+			var zero T
+			return zero, false
+		}
+	}
+}
+
 // A ClientConnection is a [Connection] that is specific to the MCP client.
 //
 // If client connections implement this interface, they may receive information
@@ -102,8 +125,8 @@ type Connection interface {
 type clientConnection interface {
 	Connection
 
-	// sessionUpdated is called whenever the client session state changes.
-	sessionUpdated(clientSessionState)
+	// clientSessionUpdated is called whenever the client session state changes.
+	clientSessionUpdated(clientSessionState)
 }
 
 // A serverConnection is a Connection that is specific to the MCP server.
@@ -115,8 +138,8 @@ type clientConnection interface {
 type serverConnection interface {
 	Connection
 
-	// sessionUpdated is called whenever the server session state changes.
-	sessionUpdated(ServerSessionState)
+	// serverSessionUpdated is called whenever the server session state changes.
+	serverSessionUpdated(ServerSessionState)
 }
 
 // DefaultMaxLineLength is the default maximum number of bytes buffered while
@@ -203,8 +226,6 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 	if err != nil {
 		return zero, err
 	}
-	// If logging is configured, write message logs.
-	reader, writer := jsonrpc2.Reader(mcpConn), jsonrpc2.Writer(mcpConn)
 	var (
 		h         H
 		preempter = canceller{logger: logger}
@@ -218,12 +239,13 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 	// handler contexts when their own lifecycle IS the cancellation signal
 	// (e.g., a connection bound to a single HTTP request).
 	var propagateCancellation bool
-	if cp, ok := mcpConn.(cancellationPropagator); ok {
+	if cp, ok := unwrapConn[cancellationPropagator](mcpConn); ok {
 		propagateCancellation = cp.propagateCancellation()
 	}
+	dropper, _ := unwrapConn[jsonrpc2.ResponseDropper](mcpConn)
 	_ = jsonrpc2.NewConnection(ctx, jsonrpc2.ConnectionConfig{
-		Reader:    reader,
-		Writer:    writer,
+		Reader:    mcpConn,
+		Writer:    mcpConn,
 		Closer:    mcpConn,
 		Bind:      bind,
 		Preempter: &preempter,
@@ -233,7 +255,11 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 		OnInternalError: func(err error) {
 			logger.Error("jsonrpc2 internal error", "error", err)
 		},
+		OnResponseWriteError: func(req *jsonrpc2.Request, err error) {
+			logger.Warn("failed to write response", "method", req.Method, "id", req.ID.Raw(), "error", err)
+		},
 		PropagateCancellation: propagateCancellation,
+		ResponseDropper:       dropper,
 	})
 	assert(preempter.conn != nil, "unbound preempter")
 	return h, nil
@@ -310,7 +336,7 @@ func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params 
 		// is nothing to cancel, and the spec permits notifications/cancelled
 		// only for requests believed to still be in progress.
 		return nil
-	case errors.Is(err, jsonrpc2.ErrClientClosing), errors.Is(err, jsonrpc2.ErrServerClosing):
+	case errors.Is(err, jsonrpc2.ErrConnClosing):
 		if cause := withoutClosingErrors(err); cause != nil {
 			return fmt.Errorf("%w: calling %q: %w", ErrConnectionClosed, method, cause)
 		}
@@ -344,11 +370,11 @@ func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params 
 	return nil
 }
 
-// withoutClosingErrors returns err with jsonrpc2.ErrClientClosing and
-// jsonrpc2.ErrServerClosing removed from its tree, or nil if nothing else is
-// left. Those errors are internal: wrapping them would expose their codes.
+// withoutClosingErrors returns err with jsonrpc2.ErrConnClosing removed from
+// its tree, or nil if nothing else is left. That error is internal: wrapping it
+// would expose its code.
 func withoutClosingErrors(err error) error {
-	if !errors.Is(err, jsonrpc2.ErrClientClosing) && !errors.Is(err, jsonrpc2.ErrServerClosing) {
+	if !errors.Is(err, jsonrpc2.ErrConnClosing) {
 		return err
 	}
 	switch err := err.(type) {
@@ -457,27 +483,11 @@ func (s *loggingConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	return err
 }
 
-// DropResponse implements [jsonrpc2.ResponseDropper] by forwarding to the
-// delegate: the connection asks its writer for the interface, so a wrapper
-// without it would keep the delegate from learning that a call was cancelled.
-func (s *loggingConn) DropResponse(id jsonrpc.ID) {
-	if dropper, ok := s.delegate.(jsonrpc2.ResponseDropper); ok {
-		dropper.DropResponse(id)
-	}
-}
-
-// sessionUpdated implements [serverConnection] by forwarding to the delegate,
-// whose behavior may depend on the negotiated protocol version (see
-// [ioConn.DropResponse]).
-func (s *loggingConn) sessionUpdated(state ServerSessionState) {
-	if c, ok := s.delegate.(serverConnection); ok {
-		c.sessionUpdated(state)
-	}
-}
-
 func (s *loggingConn) Close() error {
 	return s.delegate.Close()
 }
+
+func (s *loggingConn) Unwrap() Connection { return s.delegate }
 
 // A rwc binds an io.ReadCloser and io.WriteCloser together to create an
 // io.ReadWriteCloser.
@@ -523,7 +533,10 @@ type ioConn struct {
 	protocolVersion string
 	dropped         map[jsonrpc2.ID]bool // lazily allocated
 
-	writeMu sync.Mutex         // guards Write, which must be concurrency safe.
+	// writeMu is a 1-element semaphore guarding Write, which must be
+	// concurrency safe. Send to it to lock and receive from it to unlock.
+	// Unlike a sync.Mutex, waiting for it can stop when the context is done.
+	writeMu chan struct{}
 	rwc     io.ReadWriteCloser // the underlying stream
 
 	// incoming receives messages from the read loop started in [newIOConn].
@@ -580,7 +593,7 @@ func newIOConnLimited(rwc io.ReadWriteCloser, maxLineLength int) *ioConn {
 			limiter *frameLimitReader
 		)
 		if limit > 0 {
-			limiter = &frameLimitReader{r: rwc, limit: limit}
+			limiter = &frameLimitReader{r: rwc, limit: int64(limit)}
 			reader = limiter
 		}
 		dec := json.NewDecoder(reader)
@@ -610,11 +623,12 @@ func newIOConnLimited(rwc io.ReadWriteCloser, maxLineLength int) *ioConn {
 				return
 			}
 			if limiter != nil {
-				limiter.resetFrame()
+				limiter.beginFrame(dec.InputOffset())
 			}
 		}
 	}()
 	return &ioConn{
+		writeMu:  make(chan struct{}, 1),
 		rwc:      rwc,
 		incoming: incoming,
 		closed:   closed,
@@ -627,29 +641,36 @@ var errFrameTooLarge = errors.New("inbound JSON-RPC frame exceeded the configure
 
 // frameLimitReader bounds the number of bytes [json.Decoder] may buffer while
 // decoding a single JSON value. Read returns [errFrameTooLarge] once the budget is exhausted.
+//
+// The decoder reads ahead, so when it finishes a value it may already hold
+// bytes of the next one. Those bytes belong to the next frame's budget, which
+// therefore starts at the decoder's input offset rather than at the reader's.
 type frameLimitReader struct {
 	r     io.Reader
-	limit int
-	count int
+	limit int64
+	read  int64 // bytes read from r
+	start int64 // offset in r of the current frame
 }
 
 func (r *frameLimitReader) Read(p []byte) (int, error) {
-	if r.count >= r.limit {
+	remaining := r.limit - (r.read - r.start)
+	if remaining <= 0 {
 		return 0, errFrameTooLarge
 	}
-	if len(p) > r.limit-r.count {
-		p = p[:r.limit-r.count]
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
 	}
 	n, err := r.r.Read(p)
-	r.count += n
+	r.read += int64(n)
 	return n, err
 }
 
-func (r *frameLimitReader) resetFrame() { r.count = 0 }
+// beginFrame starts the budget of a frame that begins at offset in r.
+func (r *frameLimitReader) beginFrame(offset int64) { r.start = offset }
 
 func (c *ioConn) SessionID() string { return "" }
 
-func (c *ioConn) sessionUpdated(state ServerSessionState) {
+func (c *ioConn) serverSessionUpdated(state ServerSessionState) {
 	protocolVersion := state.NegotiatedProtocolVersion
 	if protocolVersion == "" {
 		// 2025-03-26 is used, because it's the last spec version
@@ -852,8 +873,12 @@ func (t *ioConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	default:
 	}
 
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
+	select {
+	case t.writeMu <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-t.writeMu }()
 
 	// Batching support: if msg is a Response, it may have completed a batch, so
 	// check that first. Otherwise, it is a request or notification, and we may

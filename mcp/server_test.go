@@ -1848,7 +1848,6 @@ func TestServerSessionHandle_RejectsRemovedMethodsOnNewProtocol(t *testing.T) {
 	}{
 		{"initialize", methodInitialize},
 		{"ping", methodPing},
-		{"notifications/initialized", notificationInitialized},
 	}
 
 	for _, tc := range tests {
@@ -1876,6 +1875,67 @@ func TestServerSessionHandle_RejectsRemovedMethodsOnNewProtocol(t *testing.T) {
 			}
 			if !strings.Contains(jerr.Message, tc.method) {
 				t.Errorf("method %q: message %q does not mention method name", tc.method, jerr.Message)
+			}
+		})
+	}
+}
+
+// TestServerIgnoresRootsListChangedOnNewProtocol verifies that the server does
+// not call RootsListChangedHandler for a notifications/roots/list_changed
+// received on a session negotiated at 2026-07-28, whose schema removes the
+// notification (SEP-2575), and still calls it on earlier versions.
+func TestServerIgnoresRootsListChangedOnNewProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		protocolVersion string
+		wantCalls       int
+	}{
+		{protocolVersion20260728, 0},
+		{protocolVersion20251125, 1},
+	} {
+		t.Run(tc.protocolVersion, func(t *testing.T) {
+			ctx := context.Background()
+
+			var mu sync.Mutex
+			calls := 0
+			s := NewServer(testImpl, &ServerOptions{
+				RootsListChangedHandler: func(context.Context, *RootsListChangedRequest) {
+					mu.Lock()
+					calls++
+					mu.Unlock()
+				},
+			})
+			ct, st := NewInMemoryTransports()
+			ss, err := s.Connect(ctx, st, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ss.Close()
+
+			cs, err := NewClient(testImpl, nil).Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: tc.protocolVersion})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cs.Close()
+
+			// A call on the new protocol records the session's version on the server.
+			if _, err := cs.ListTools(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			// Send the notification directly, bypassing the client-side filter in
+			// Client.AddRoots, to simulate a non-conforming client.
+			if err := handleNotify(ctx, notificationRootsListChanged, newClientRequest(cs, &RootsListChangedParams{})); err != nil {
+				t.Fatal(err)
+			}
+			// The server handles incoming messages in order, so once this call
+			// returns the notification has been processed.
+			if _, err := cs.ListTools(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if calls != tc.wantCalls {
+				t.Errorf("RootsListChangedHandler calls = %d, want %d", calls, tc.wantCalls)
 			}
 		})
 	}
@@ -2369,6 +2429,57 @@ func TestNotifySessionsIsolatesStalledPeer(t *testing.T) {
 	stalledConn.Close()
 }
 
+// TestListChangedSkipsSessionsWithoutVersion checks that a list-changed
+// notification is not broadcast to a session whose protocol version is not
+// known yet: a legacy session before initialize, or a 2026-07-28 request not
+// yet handled, whose only stream may be a subscriptions/listen that did not
+// ask for it.
+func TestListChangedSkipsSessionsWithoutVersion(t *testing.T) {
+	ctx := context.Background()
+	server := NewServer(testImpl, nil)
+	ct, st := NewInMemoryTransports()
+	ss, err := server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	conn, err := ct.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	msgs := make(chan jsonrpc.Message, 10)
+	go func() {
+		defer close(msgs)
+		for {
+			msg, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			msgs <- msg
+		}
+	}()
+
+	server.notifySessions(notificationToolListChanged)
+
+	// Whatever the broadcast wrote to the session arrives before the response
+	// to a request sent after it.
+	ping := &jsonrpc.Request{ID: jsonrpc2.Int64ID(1), Method: methodPing}
+	if err := conn.Write(ctx, ping); err != nil {
+		t.Fatal(err)
+	}
+	for msg := range msgs {
+		if resp, ok := msg.(*jsonrpc.Response); ok && resp.ID == ping.ID {
+			return
+		}
+		if req, ok := msg.(*jsonrpc.Request); ok {
+			t.Errorf("session with no protocol version received %q", req.Method)
+		}
+	}
+	t.Fatal("connection closed before the ping response")
+}
+
 // TestNotifySubscribedSessionsDoesNotShareMeta: caller-supplied non-nil _meta,
 // four modern subscribers notified concurrently. Each peer must receive its own
 // subscription ID and the caller's params must be left untouched.
@@ -2376,7 +2487,7 @@ func TestNotifySubscribedSessionsDoesNotShareMeta(t *testing.T) {
 	ctx := context.Background()
 	server := NewServer(testImpl, nil)
 
-	subscribers := map[*ServerSession]jsonrpc.ID{}
+	subscribers := map[*ServerSession][]jsonrpc.ID{}
 	want := map[*ServerSession]string{}
 	var mu sync.Mutex
 	got := map[string]any{}
@@ -2395,7 +2506,7 @@ func TestNotifySubscribedSessionsDoesNotShareMeta(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		subscribers[ss] = id
+		subscribers[ss] = []jsonrpc.ID{id}
 		want[ss] = "sub-" + name
 		readers.Add(1)
 		go func() {
@@ -2441,6 +2552,102 @@ func TestNotifySubscribedSessionsDoesNotShareMeta(t *testing.T) {
 	}
 	if _, polluted := params.Meta[MetaKeySubscriptionID]; polluted || len(params.Meta) != 1 {
 		t.Errorf("caller params.Meta mutated: %v", params.Meta)
+	}
+}
+
+// TestServerSubscribe_LegacyResubscribeReplacesID verifies that on a session
+// before 2026-07-28 a second resources/subscribe for a URI replaces the
+// request ID the session holds for it rather than adding one, and that
+// resources/unsubscribe then ends the subscription.
+func TestServerSubscribe_LegacyResubscribeReplacesID(t *testing.T) {
+	const uri = "file:///r1"
+	server := NewServer(testImpl, &ServerOptions{
+		SubscribeHandler:   func(context.Context, *SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *UnsubscribeRequest) error { return nil },
+	})
+	server.AddResource(&Resource{Name: "r1", URI: uri}, nil)
+
+	ct, st := NewInMemoryTransports()
+	ss, err := server.Connect(context.Background(), st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer ss.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cs, err := NewClient(testImpl, nil).Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer cs.Close()
+
+	// held returns the request IDs the session holds for uri.
+	held := func() []jsonrpc.ID {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return slices.Clone(server.resourceSubscriptions[uri][ss])
+	}
+	if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	first := held()
+	if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+		t.Fatalf("second Subscribe: %v", err)
+	}
+	second := held()
+	if len(first) != 1 || len(second) != 1 || second[0] == first[0] {
+		t.Errorf("the session holds request IDs %v after one resources/subscribe and %v after a second, want the second's ID alone", first, second)
+	}
+
+	if err := cs.Unsubscribe(ctx, &UnsubscribeParams{URI: uri}); err != nil {
+		t.Fatalf("Unsubscribe: %v", err)
+	}
+	if ids := held(); len(ids) != 0 {
+		t.Errorf("the session holds request IDs %v after resources/unsubscribe, want none", ids)
+	}
+}
+
+func TestServerDisconnect_DropsEmptyResourceSubscriptions(t *testing.T) {
+	const uri = "file:///r1"
+	server := NewServer(testImpl, &ServerOptions{
+		SubscribeHandler:   func(context.Context, *SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *UnsubscribeRequest) error { return nil },
+	})
+	ctx := t.Context()
+	subscribe := func() (*ClientSession, *ServerSession) {
+		ct, st := NewInMemoryTransports()
+		ss, err := server.Connect(ctx, st, nil)
+		if err != nil {
+			t.Fatalf("server connect: %v", err)
+		}
+		cs, err := NewClient(testImpl, nil).Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+		if err != nil {
+			t.Fatalf("client connect: %v", err)
+		}
+		if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		return cs, ss
+	}
+	hasEntry := func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		_, ok := server.resourceSubscriptions[uri]
+		return ok
+	}
+	cs1, ss1 := subscribe()
+	cs2, ss2 := subscribe()
+
+	cs1.Close()
+	ss1.Wait()
+	if !hasEntry() {
+		t.Fatalf("no entry for %s after one of its two subscribers disconnected", uri)
+	}
+
+	cs2.Close()
+	ss2.Wait()
+	if hasEntry() {
+		t.Errorf("entry for %s still present after its last subscriber disconnected", uri)
 	}
 }
 
@@ -2807,5 +3014,212 @@ func TestServerUnknownProtocolVersion_NewProtocol(t *testing.T) {
 				t.Errorf("UnsupportedProtocolVersionData.Supported mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// rawSession is a JSON-RPC connection to a server, driven message by message
+// so a test can run a handshake the SDK's own client does not offer.
+type rawSession struct {
+	write func(jsonrpc.Message, error)
+	read  func() jsonrpc.Message
+}
+
+// connectNegotiatedDown runs initialize declaring protocolVersion20260728 and
+// asserts it settles on protocolVersion20251125, so InitializeParams and the
+// negotiated version disagree.
+func connectNegotiatedDown(t *testing.T, ctx context.Context, srv *Server) *rawSession {
+	t.Helper()
+
+	ct, st := NewInMemoryTransports()
+	ss, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server.Connect() error = %v", err)
+	}
+	t.Cleanup(func() { ss.Close() })
+
+	conn, err := ct.Connect(ctx)
+	if err != nil {
+		t.Fatalf("transport.Connect() error = %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	sess := &rawSession{
+		write: func(msg jsonrpc.Message, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("building message: %v", err)
+			}
+			if err := conn.Write(ctx, msg); err != nil {
+				t.Fatalf("conn.Write() error = %v", err)
+			}
+		},
+		read: func() jsonrpc.Message {
+			t.Helper()
+			msg, err := conn.Read(ctx)
+			if err != nil {
+				t.Fatalf("conn.Read() error = %v", err)
+			}
+			return msg
+		},
+	}
+
+	sess.write(jsonrpc2.NewCall(jsonrpc2.Int64ID(1), methodInitialize, &InitializeParams{
+		ProtocolVersion: protocolVersion20260728,
+		ClientInfo:      testImpl,
+		Capabilities:    &ClientCapabilities{},
+	}))
+	initResp, ok := sess.read().(*jsonrpc2.Response)
+	if !ok {
+		t.Fatalf("initialize was not answered with a response")
+	}
+	if initResp.Error != nil {
+		t.Fatalf("initialize failed: %v", initResp.Error)
+	}
+	var initRes InitializeResult
+	if err := json.Unmarshal(initResp.Result, &initRes); err != nil {
+		t.Fatalf("unmarshalling initialize result: %v", err)
+	}
+	if initRes.ProtocolVersion != protocolVersion20251125 {
+		t.Fatalf("negotiated protocol version = %q, want %q", initRes.ProtocolVersion, protocolVersion20251125)
+	}
+	sess.write(jsonrpc2.NewNotification(notificationInitialized, &InitializedParams{}))
+	return sess
+}
+
+// TestNotifySessions_NegotiatedDownFromNewProtocol asserts that a session
+// negotiated down from protocolVersion20260728 receives a list-changed
+// notification on the shared session channel.
+func TestNotifySessions_NegotiatedDownFromNewProtocol(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	srv := NewServer(testImpl, nil)
+	sess := connectNegotiatedDown(t, ctx, srv)
+
+	srv.AddTool(&Tool{Name: "act", InputSchema: &jsonschema.Schema{Type: "object"}}, nil)
+
+	msg := sess.read()
+	note, ok := msg.(*jsonrpc2.Request)
+	if !ok {
+		t.Fatalf("got %T, want the %q notification", msg, notificationToolListChanged)
+	}
+	if note.Method != notificationToolListChanged {
+		t.Fatalf("notification method = %q, want %q", note.Method, notificationToolListChanged)
+	}
+}
+
+// TestResourceUpdated_NegotiatedDownFromNewProtocol asserts the same for a
+// resource update, which must also carry no subscription id in _meta, since
+// the negotiated version does not define one.
+func TestResourceUpdated_NegotiatedDownFromNewProtocol(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const uri = "test://resource"
+	srv := NewServer(testImpl, &ServerOptions{
+		SubscribeHandler:   func(context.Context, *SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *UnsubscribeRequest) error { return nil },
+	})
+	srv.AddResource(&Resource{URI: uri, Name: "res"},
+		func(context.Context, *ReadResourceRequest) (*ReadResourceResult, error) {
+			return &ReadResourceResult{Contents: []*ResourceContents{{URI: uri, Text: "data"}}}, nil
+		})
+
+	sess := connectNegotiatedDown(t, ctx, srv)
+
+	sess.write(jsonrpc2.NewCall(jsonrpc2.Int64ID(2), methodSubscribe, &SubscribeParams{URI: uri}))
+	subResp, ok := sess.read().(*jsonrpc2.Response)
+	if !ok {
+		t.Fatalf("subscribe was not answered with a response")
+	}
+	if subResp.Error != nil {
+		t.Fatalf("subscribe failed: %v", subResp.Error)
+	}
+
+	if err := srv.ResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: uri}); err != nil {
+		t.Fatalf("ResourceUpdated() error = %v", err)
+	}
+
+	msg := sess.read()
+	note, ok := msg.(*jsonrpc2.Request)
+	if !ok {
+		t.Fatalf("got %T, want the %q notification", msg, notificationResourceUpdated)
+	}
+	if note.Method != notificationResourceUpdated {
+		t.Fatalf("notification method = %q, want %q", note.Method, notificationResourceUpdated)
+	}
+	var params ResourceUpdatedNotificationParams
+	if err := json.Unmarshal(note.Params, &params); err != nil {
+		t.Fatalf("unmarshalling notification params: %v", err)
+	}
+	if params.URI != uri {
+		t.Errorf("notification URI = %q, want %q", params.URI, uri)
+	}
+	if _, ok := params.GetMeta()[MetaKeySubscriptionID]; ok {
+		t.Errorf("notification carries %q, which protocol version %s does not define",
+			MetaKeySubscriptionID, protocolVersion20251125)
+	}
+}
+
+// TestNegotiatedLegacyProtocol_NoHandshakeIsLegacy pins that a session with no
+// recorded protocol version reads as legacy, as a negotiated-down one does.
+func TestNegotiatedLegacyProtocol_NoHandshakeIsLegacy(t *testing.T) {
+	tests := []struct {
+		name  string
+		state ServerSessionState
+		want  bool
+	}{
+		{name: "no handshake", want: true},
+		{
+			name: "discover, new protocol",
+			state: ServerSessionState{
+				InitializeParams: &InitializeParams{ProtocolVersion: protocolVersion20260728},
+			},
+			want: false,
+		},
+		{
+			name: "initialize, legacy version",
+			state: ServerSessionState{
+				InitializeParams:          &InitializeParams{ProtocolVersion: protocolVersion20251125},
+				NegotiatedProtocolVersion: protocolVersion20251125,
+			},
+			want: true,
+		},
+		{
+			name: "initialize, negotiated down",
+			state: ServerSessionState{
+				InitializeParams:          &InitializeParams{ProtocolVersion: protocolVersion20260728},
+				NegotiatedProtocolVersion: protocolVersion20251125,
+			},
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ss := &ServerSession{state: tt.state}
+			if got := ss.negotiatedLegacyProtocol(); got != tt.want {
+				t.Errorf("negotiatedLegacyProtocol() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestServerPingRemovedOnNewProtocol verifies that ServerSession.Ping on a
+// session negotiated at 2026-07-28 returns a jsonrpc.Error with
+// CodeMethodNotFound instead of sending the ping method, which the 2026-07-28
+// protocol schema removes.
+func TestServerPingRemovedOnNewProtocol(t *testing.T) {
+	ss := &ServerSession{state: ServerSessionState{NegotiatedProtocolVersion: protocolVersion20260728}}
+	err := ss.Ping(t.Context(), nil)
+	var jsonrpcErr *jsonrpc.Error
+	if !errors.As(err, &jsonrpcErr) {
+		t.Fatalf("Ping on a 2026-07-28 session = %v (%T), want *jsonrpc.Error", err, err)
+	}
+	if jsonrpcErr.Code != jsonrpc.CodeMethodNotFound {
+		t.Errorf("code = %d, want %d", jsonrpcErr.Code, jsonrpc.CodeMethodNotFound)
+	}
+	if got, want := jsonrpcErr.Message, `"ping" is not supported in the new protocol`; got != want {
+		t.Errorf("message = %q, want %q", got, want)
 	}
 }

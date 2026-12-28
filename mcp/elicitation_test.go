@@ -312,3 +312,28 @@ func TestElicitationNoValidationWithoutAccept(t *testing.T) {
 		})
 	}
 }
+
+// TestElicitationCyclicSchema checks that a requestedSchema containing a $ref
+// cycle is reported as an error instead of crashing the client with a stack
+// overflow when accepted content is validated against it.
+func TestElicitationCyclicSchema(t *testing.T) {
+	c := NewClient(testImpl, &ClientOptions{
+		ElicitationHandler: func(context.Context, *ElicitRequest) (*ElicitResult, error) {
+			return &ElicitResult{Action: "accept", Content: map[string]any{"name": "alice"}}, nil
+		},
+	})
+	schema := map[string]any{
+		"type": "object",
+		"$ref": "#",
+		"properties": map[string]any{
+			"name": map[string]any{"type": "string"},
+		},
+	}
+	_, err := c.elicit(context.Background(), &ElicitRequest{
+		Params: &ElicitParams{Mode: "form", Message: "name?", RequestedSchema: schema},
+	})
+	var rpcErr *jsonrpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != jsonrpc.CodeInvalidParams {
+		t.Fatalf("elicit with a cyclic requested schema: got error %v, want a jsonrpc.Error with code %d", err, jsonrpc.CodeInvalidParams)
+	}
+}
