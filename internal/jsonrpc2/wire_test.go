@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -209,6 +210,34 @@ func TestWireErrorIs(t *testing.T) {
 			if got := errors.Is(err, test.target); got != test.want {
 				t.Errorf("errors.Is(%v, %v) = %v, want %v", err, test.target, got, test.want)
 			}
+		})
+	}
+}
+
+// TestEncodeWrappedWireError checks that wrapping a wire error changes only the
+// message that is sent: the code and the data still come from the wire error.
+func TestEncodeWrappedWireError(t *testing.T) {
+	werr := &jsonrpc2.WireError{Code: -32042, Message: "sign in first", Data: json.RawMessage(`{"url":"https://example.com"}`)}
+	for _, test := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"direct", werr, "sign in first"},
+		{"wrapped", fmt.Errorf("checkout: %w", werr), "checkout: sign in first"},
+		{"joined", errors.Join(errors.New("checkout"), werr), `checkout\nsign in first`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resp, err := jsonrpc2.NewResponse(jsonrpc2.Int64ID(1), nil, test.err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := jsonrpc2.EncodeMessage(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := `{"jsonrpc":"2.0","id":1,"error":{"code":-32042,"message":"` + test.want + `","data":{"url":"https://example.com"}}}`
+			checkJSON(t, got, []byte(want))
 		})
 	}
 }
