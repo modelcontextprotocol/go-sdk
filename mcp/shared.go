@@ -182,6 +182,52 @@ func handleNotify(ctx context.Context, method string, req Request) error {
 	return err
 }
 
+func isStandardMethod(method string) bool {
+	_, inServer := serverMethodInfos[method]
+	_, inClient := clientMethodInfos[method]
+	return inServer || inClient
+}
+
+// NotifyCustomMethod sends a custom (non-standard) JSON-RPC notification on
+// session (either a [*ClientSession] or a [*ServerSession]).
+//
+// The method must have been registered via [AddClientSendingCustomNotification]
+// (for a [*ClientSession]) or [AddServerSendingCustomNotification] (for a
+// [*ServerSession]).
+func NotifyCustomMethod[P paramsPtr[PT], PT any](
+	ctx context.Context,
+	session Session,
+	method string,
+	params P,
+) error {
+	if method == "" {
+		return fmt.Errorf("mcp: NotifyCustomMethod: empty method name")
+	}
+	var req Request
+	var registerHint string
+	switch s := session.(type) {
+	case *ClientSession:
+		req = newClientRequest(s, orZero[Params](params))
+		registerHint = "AddClientSendingCustomNotification"
+	case *ServerSession:
+		req = newServerRequest(s, orZero[Params](params))
+		registerHint = "AddServerSendingCustomNotification"
+	default:
+		return fmt.Errorf("mcp: NotifyCustomMethod: nil or unsupported session %T", session)
+	}
+	if isStandardMethod(method) {
+		return fmt.Errorf("mcp: NotifyCustomMethod: %q shadows a standard MCP method", method)
+	}
+	info, ok := session.sendingMethodInfos()[method]
+	if !ok {
+		return fmt.Errorf("mcp: NotifyCustomMethod: %q is not registered; call %s first", method, registerHint)
+	}
+	if info.flags&notification == 0 {
+		return fmt.Errorf("mcp: NotifyCustomMethod: %q is registered as a request, not a notification", method)
+	}
+	return handleNotify(ctx, method, req)
+}
+
 func handleSend[R Result](ctx context.Context, method string, req Request) (R, error) {
 	mh := req.GetSession().sendingMethodHandler()
 	// mh might be user code, so ensure that it returns the right values for the jsonrpc2 protocol.
@@ -349,7 +395,7 @@ func newServerMethodInfo[P paramsPtr[T], R Result, T any](d typedServerMethodHan
 // If isRequest is set, the method is treated as a request rather than a
 // notification.
 func newMethodInfo[P paramsPtr[T], R Result, T any](flags methodFlags) methodInfo {
-	return methodInfo{
+	info := methodInfo{
 		flags: flags,
 		unmarshalParams: func(m json.RawMessage) (Params, error) {
 			var p P
@@ -379,6 +425,10 @@ func newMethodInfo[P paramsPtr[T], R Result, T any](flags methodFlags) methodInf
 		// the signature as the unpointered type.
 		newResult: func() Result { return reflect.New(reflect.TypeFor[R]().Elem()).Interface().(R) },
 	}
+	if flags&notification != 0 {
+		info.newResult = nil
+	}
+	return info
 }
 
 // serverMethod is glue for creating a typedMethodHandler from a method on Server.

@@ -574,6 +574,7 @@ func connectStreamable(ctx context.Context, server *Server, transport *Streamabl
 		return nil, err
 	}
 	transport.connection.server = server
+	transport.connection.session = s
 	transport.connection.toolLookup = server.getServerTool
 	return s, nil
 }
@@ -977,6 +978,7 @@ type streamableServerConn struct {
 	logger *slog.Logger
 
 	server     *Server
+	session    *ServerSession
 	toolLookup func(name string) (*serverTool, bool)
 
 	incoming chan jsonrpc.Message // messages from the client to the server
@@ -1878,6 +1880,20 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 	//
 	// [§2.1.4]: https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#sending-messages-to-the-server
 	if len(calls) == 0 {
+		if c.stateless && c.session != nil {
+			// In stateless mode, serveStateless closes the ephemeral session
+			// immediately after ServeHTTP returns. Dispatch notifications
+			// synchronously here so they finish before session teardown.
+			for _, msg := range incoming {
+				if jreq, ok := msg.(*jsonrpc.Request); ok {
+					if _, err := c.session.handle(req.Context(), jreq); err != nil {
+						c.logger.Error("handling stateless notification", "method", jreq.Method, "error", err)
+					}
+				}
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		for _, msg := range incoming {
 			select {
 			case c.incoming <- msg:

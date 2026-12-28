@@ -1743,7 +1743,10 @@ func AddSendingCustomMethod[P paramsPtr[PT], R Result, PT any](
 	c *Client,
 	method string,
 ) error {
-	if _, ok := serverMethodInfos[method]; ok {
+	if method == "" {
+		return fmt.Errorf("mcp: AddSendingCustomMethod: empty method name")
+	}
+	if isStandardMethod(method) {
 		return fmt.Errorf("mcp: AddSendingCustomMethod: %q shadows a standard MCP method", method)
 	}
 
@@ -1760,6 +1763,29 @@ func AddSendingCustomMethod[P paramsPtr[PT], R Result, PT any](
 	return nil
 }
 
+// AddClientSendingCustomNotification registers a custom (non-standard) JSON-RPC
+// notification that c may send to a server via [NotifyCustomMethod].
+//
+// AddClientSendingCustomNotification returns an error if method is empty or
+// shadows a standard MCP method. Registering the same method twice replaces the
+// previous registration.
+func AddClientSendingCustomNotification[P paramsPtr[PT], PT any](
+	c *Client,
+	method string,
+) error {
+	if method == "" {
+		return fmt.Errorf("mcp: AddClientSendingCustomNotification: empty method name")
+	}
+	if isStandardMethod(method) {
+		return fmt.Errorf("mcp: AddClientSendingCustomNotification: %q shadows a standard MCP method", method)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sendMethods = maps.Clone(c.sendMethods)
+	c.sendMethods[method] = methodInfo{flags: notification}
+	return nil
+}
+
 // CallCustomMethod sends a custom (non-standard) JSON-RPC method to the
 // server and decodes the response into R.
 //
@@ -1773,11 +1799,15 @@ func CallCustomMethod[P paramsPtr[PT], R Result, PT any](
 ) (R, error) {
 	c := cs.client
 	c.mu.Lock()
-	_, ok := c.sendMethods[method]
+	info, ok := c.sendMethods[method]
 	c.mu.Unlock()
 	if !ok {
 		var zero R
 		return zero, fmt.Errorf("mcp: CallCustomMethod: %q is not registered; call AddSendingCustomMethod first", method)
+	}
+	if info.flags&notification != 0 {
+		var zero R
+		return zero, fmt.Errorf("mcp: CallCustomMethod: %q is registered as a notification, not a request", method)
 	}
 	if cs.usesNewProtocol() {
 		params = injectRequestMeta(cs, params)
@@ -1786,4 +1816,34 @@ func CallCustomMethod[P paramsPtr[PT], R Result, PT any](
 		Session: cs,
 		Params:  params,
 	})
+}
+
+// AddClientReceivingCustomNotification registers a handler for a custom
+// (non-standard) JSON-RPC notification received from a server.
+//
+// AddClientReceivingCustomNotification returns an error if method is empty,
+// shadows a standard MCP method, or handler is nil. Registering the same custom
+// method twice replaces the previous handler.
+func AddClientReceivingCustomNotification[P paramsPtr[T], T any](
+	c *Client,
+	method string,
+	handler func(context.Context, *ClientRequest[P]) error,
+) error {
+	if method == "" {
+		return fmt.Errorf("mcp: AddClientReceivingCustomNotification: empty method name")
+	}
+	if handler == nil {
+		return fmt.Errorf("mcp: AddClientReceivingCustomNotification: nil handler")
+	}
+	if isStandardMethod(method) {
+		return fmt.Errorf("mcp: AddClientReceivingCustomNotification: %q shadows a standard MCP method", method)
+	}
+	typed := typedClientMethodHandler[P, Result](func(ctx context.Context, req *ClientRequest[P]) (Result, error) {
+		return nil, handler(ctx, req)
+	})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.receiveMethods = maps.Clone(c.receiveMethods)
+	c.receiveMethods[method] = newClientMethodInfo(typed, notification|missingParamsOK)
+	return nil
 }

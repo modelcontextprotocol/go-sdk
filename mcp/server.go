@@ -85,8 +85,13 @@ type Server struct {
 	// receiveMethods is the merged map of methods this server may receive
 	// from a client: it always contains the standard server methods (from
 	// serverMethodInfos) plus any custom methods registered via
-	// [AddReceivingCustomMethod].
+	// [AddReceivingCustomMethod] or [AddServerReceivingCustomNotification].
 	receiveMethods map[string]methodInfo
+	// sendMethods is the merged map of methods this server may send to a
+	// client: it always contains the standard client methods (from
+	// clientMethodInfos) plus any custom notifications registered via
+	// [AddServerSendingCustomNotification].
+	sendMethods map[string]methodInfo
 }
 
 // ServerOptions is used to configure behavior of the server.
@@ -269,9 +274,6 @@ func NewServer(impl *Implementation, options *ServerOptions) *Server {
 		opts.Logger = ensureLogger(nil)
 	}
 
-	receiveMethods := make(map[string]methodInfo, len(serverMethodInfos))
-	maps.Copy(receiveMethods, serverMethodInfos)
-
 	s := &Server{
 		impl:                        impl,
 		opts:                        opts,
@@ -287,7 +289,8 @@ func NewServer(impl *Implementation, options *ServerOptions) *Server {
 		resourceChangeSubscriptions: make(map[*ServerSession][]jsonrpc.ID),
 		resourceSubscriptions:       make(map[string]map[*ServerSession][]jsonrpc.ID),
 		pendingNotifications:        make(map[string]*time.Timer),
-		receiveMethods:              receiveMethods,
+		receiveMethods:              maps.Clone(serverMethodInfos),
+		sendMethods:                 maps.Clone(clientMethodInfos),
 	}
 	s.AddReceivingMiddleware(serverMultiRoundTripMiddleware())
 	return s
@@ -2198,7 +2201,11 @@ func initializeMethodInfo() methodInfo {
 	return info
 }
 
-func (ss *ServerSession) sendingMethodInfos() map[string]methodInfo { return clientMethodInfos }
+func (ss *ServerSession) sendingMethodInfos() map[string]methodInfo {
+	ss.server.mu.Lock()
+	defer ss.server.mu.Unlock()
+	return ss.server.sendMethods
+}
 
 func (s *Server) receivingMethodInfos() map[string]methodInfo {
 	s.mu.Lock()
@@ -2644,23 +2651,78 @@ func AddReceivingCustomMethod[P paramsPtr[T], R Result, T any](
 	method string,
 	handler func(ctx context.Context, ss *ServerSession, params P) (R, error),
 ) error {
+	if handler == nil {
+		return fmt.Errorf("mcp: AddReceivingCustomMethod: nil handler")
+	}
 	return AddReceivingCustomRequestHandler(s, method, func(ctx context.Context, req *ServerRequest[P]) (R, error) {
 		return handler(ctx, req.Session, req.Params)
 	})
 }
 
-// AddReceivingCustomRequestHandler registers a custom method with access to
-// the full request, including transport-specific request information.
-func AddReceivingCustomRequestHandler[P paramsPtr[T], R Result, T any](s *Server, method string, handler func(context.Context, *ServerRequest[P]) (R, error)) error {
-	if _, ok := serverMethodInfos[method]; ok {
-		return fmt.Errorf("mcp: AddReceivingCustomMethod: %q shadows a standard MCP method", method)
+func (s *Server) addReceivingCustomMethod(apiName, method string, info methodInfo) error {
+	if method == "" {
+		return fmt.Errorf("mcp: %s: empty method name", apiName)
 	}
-
-	typed := typedServerMethodHandler[P, R](handler)
+	if isStandardMethod(method) {
+		return fmt.Errorf("mcp: %s: %q shadows a standard MCP method", apiName, method)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.receiveMethods = maps.Clone(s.receiveMethods)
-	s.receiveMethods[method] = newServerMethodInfo(typed, missingParamsOK)
+	s.receiveMethods[method] = info
+	return nil
+}
+
+// AddReceivingCustomRequestHandler registers a custom method with access to
+// the full request, including transport-specific request information.
+func AddReceivingCustomRequestHandler[P paramsPtr[T], R Result, T any](
+	s *Server, method string, handler func(context.Context, *ServerRequest[P]) (R, error),
+) error {
+	if handler == nil {
+		return fmt.Errorf("mcp: AddReceivingCustomMethod: nil handler")
+	}
+	typed := typedServerMethodHandler[P, R](handler)
+	return s.addReceivingCustomMethod("AddReceivingCustomMethod", method, newServerMethodInfo(typed, missingParamsOK))
+}
+
+// AddServerReceivingCustomNotification registers a handler for a custom
+// (non-standard) JSON-RPC notification received from a client.
+//
+// AddServerReceivingCustomNotification returns an error if method is empty,
+// shadows a standard MCP method, or handler is nil. Registering the same custom
+// method twice replaces the previous handler.
+func AddServerReceivingCustomNotification[P paramsPtr[T], T any](
+	s *Server, method string, handler func(context.Context, *ServerRequest[P]) error,
+) error {
+	if handler == nil {
+		return fmt.Errorf("mcp: AddServerReceivingCustomNotification: nil handler")
+	}
+	typed := typedServerMethodHandler[P, Result](func(ctx context.Context, req *ServerRequest[P]) (Result, error) {
+		return nil, handler(ctx, req)
+	})
+	return s.addReceivingCustomMethod("AddServerReceivingCustomNotification", method, newServerMethodInfo(typed, notification|missingParamsOK))
+}
+
+// AddServerSendingCustomNotification registers a custom (non-standard) JSON-RPC
+// notification that s may send to a client via [NotifyCustomMethod].
+//
+// AddServerSendingCustomNotification returns an error if method is empty or
+// shadows a standard MCP method. Registering the same method twice replaces the
+// previous registration.
+func AddServerSendingCustomNotification[P paramsPtr[PT], PT any](
+	s *Server,
+	method string,
+) error {
+	if method == "" {
+		return fmt.Errorf("mcp: AddServerSendingCustomNotification: empty method name")
+	}
+	if isStandardMethod(method) {
+		return fmt.Errorf("mcp: AddServerSendingCustomNotification: %q shadows a standard MCP method", method)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sendMethods = maps.Clone(s.sendMethods)
+	s.sendMethods[method] = methodInfo{flags: notification}
 	return nil
 }

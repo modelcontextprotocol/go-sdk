@@ -6104,3 +6104,104 @@ func TestStreamableStateful_MissingProtocolVersionHeader(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamableCustomNotifications(t *testing.T) {
+	type noteParams struct {
+		ParamsBase
+		Text string `json:"text"`
+	}
+
+	ctx := t.Context()
+	const (
+		c2sMethod = "com.example/ping"
+		s2cMethod = "com.example/update"
+	)
+
+	serverReceived := make(chan *ServerRequest[*noteParams], 5)
+	server := NewServer(testImpl, nil)
+	if err := AddServerReceivingCustomNotification(server, c2sMethod, func(_ context.Context, req *ServerRequest[*noteParams]) error {
+		serverReceived <- req
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddServerSendingCustomNotification[*noteParams](server, s2cMethod); err != nil {
+		t.Fatal(err)
+	}
+	AddTool(server, &Tool{Name: "notify"}, func(ctx context.Context, req *CallToolRequest, _ struct{}) (*CallToolResult, struct{}, error) {
+		if err := NotifyCustomMethod(ctx, req.Session, s2cMethod, &noteParams{Text: "from-tool"}); err != nil {
+			return nil, struct{}{}, err
+		}
+		return &CallToolResult{Content: []Content{&TextContent{Text: "done"}}}, struct{}{}, nil
+	})
+
+	handler := NewStreamableHTTPHandler(
+		func(*http.Request) *Server { return server },
+		&StreamableHTTPOptions{Stateless: true},
+	)
+	t.Cleanup(handler.closeAll)
+	httpServer := httptest.NewServer(handler)
+	t.Cleanup(httpServer.Close)
+
+	clientReceived := make(chan *ClientRequest[*noteParams], 1)
+	client := NewClient(testImpl, nil)
+	if err := AddClientSendingCustomNotification[*noteParams](client, c2sMethod); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddClientReceivingCustomNotification(client, s2cMethod, func(_ context.Context, req *ClientRequest[*noteParams]) error {
+		clientReceived <- req
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := client.Connect(ctx, &StreamableClientTransport{
+		Endpoint: httpServer.URL,
+	}, &ClientSessionOptions{ProtocolVersion: protocolVersion20260728})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+
+	t.Run("client to server", func(t *testing.T) {
+		for i := range 5 {
+			want := fmt.Sprintf("msg-%d", i)
+			if err := NotifyCustomMethod(ctx, cs, c2sMethod, &noteParams{Text: want}); err != nil {
+				t.Fatalf("NotifyCustomMethod(%d): %v", i, err)
+			}
+			select {
+			case req := <-serverReceived:
+				if req.ID.IsValid() {
+					t.Errorf("notification %d unexpectedly carried ID %v", i, req.ID)
+				}
+				if req.Params == nil || req.Params.Text != want {
+					t.Errorf("notification %d text = %v, want %q", i, req.Params, want)
+				}
+				if req.Extra == nil {
+					t.Errorf("notification %d Extra is nil, want HTTP headers", i)
+				} else if got := req.Extra.Header.Get(protocolVersionHeader); got != protocolVersion20260728 {
+					t.Errorf("notification %d Extra.Header[%q] = %q, want %q",
+						i, protocolVersionHeader, got, protocolVersion20260728)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for notification %d", i)
+			}
+		}
+	})
+
+	t.Run("server to client", func(t *testing.T) {
+		if _, err := cs.CallTool(ctx, &CallToolParams{Name: "notify"}); err != nil {
+			t.Fatalf("CallTool: %v", err)
+		}
+		select {
+		case req := <-clientReceived:
+			if req.ID.IsValid() {
+				t.Errorf("notification unexpectedly carried ID %v", req.ID)
+			}
+			if req.Params == nil || req.Params.Text != "from-tool" {
+				t.Errorf("notification params = %v, want Text=%q", req.Params, "from-tool")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for server->client custom notification")
+		}
+	})
+}

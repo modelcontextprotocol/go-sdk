@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -5073,60 +5072,57 @@ func TestCustomMethods(t *testing.T) {
 		ctx, cs, "acme/unregistered", &searchParams{Query: "x"}); err == nil {
 		t.Error("CallCustomMethod: expected error for unregistered method, got nil")
 	}
-
-	t.Run("non-notifications prefix notification flag", func(t *testing.T) {
-		const method = "com.example/notify"
-		got := make(chan string, 1)
-		typed := typedServerMethodHandler[*searchParams, *emptyResult](func(ctx context.Context, req *ServerRequest[*searchParams]) (*emptyResult, error) {
-			if req.ID.IsValid() {
-				t.Errorf("notification %q unexpectedly carried request ID %v", method, req.ID)
-			}
-			got <- req.Params.Query
-			return nil, nil
-		})
-		s.mu.Lock()
-		s.receiveMethods = maps.Clone(s.receiveMethods)
-		s.receiveMethods[method] = newServerMethodInfo(typed, notification)
-		s.mu.Unlock()
-
-		c.mu.Lock()
-		c.sendMethods = maps.Clone(c.sendMethods)
-		c.sendMethods[method] = methodInfo{flags: notification}
-		c.mu.Unlock()
-
-		if err := handleNotify(ctx, method, newClientRequest(cs, &searchParams{Query: "ping"})); err != nil {
-			t.Fatalf("handleNotify(%q) error: %v", method, err)
-		}
-		select {
-		case q := <-got:
-			if q != "ping" {
-				t.Errorf("notification query = %q, want %q", q, "ping")
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for notification %q", method)
-		}
-	})
 }
 
 func TestAddCustomMethodRejectsStandardMethods(t *testing.T) {
 	type params struct{ ParamsBase }
 	type result struct{ ResultBase }
 
-	t.Run("server", func(t *testing.T) {
-		s := NewServer(testImpl, nil)
-		err := AddReceivingCustomMethod(s, "tools/call",
-			func(ctx context.Context, ss *ServerSession, p *params) (*result, error) {
-				return &result{}, nil
-			})
-		if err == nil {
-			t.Fatal("AddReceivingCustomMethod: expected error when shadowing a standard method, got nil")
-		}
-	})
+	reqHandler := func(context.Context, *ServerSession, *params) (*result, error) {
+		return &result{}, nil
+	}
+	serverNotifHandler := func(context.Context, *ServerRequest[*params]) error { return nil }
+	clientNotifHandler := func(context.Context, *ClientRequest[*params]) error { return nil }
 
-	t.Run("client", func(t *testing.T) {
+	for _, badMethod := range []string{"", "tools/call", "notifications/resources/updated"} {
+		t.Run("method="+badMethod, func(t *testing.T) {
+			s := NewServer(testImpl, nil)
+			c := NewClient(testImpl, nil)
+			if err := AddReceivingCustomMethod(s, badMethod, reqHandler); err == nil {
+				t.Errorf("AddReceivingCustomMethod(%q): expected error, got nil", badMethod)
+			}
+			if err := AddSendingCustomMethod[*params, *result](c, badMethod); err == nil {
+				t.Errorf("AddSendingCustomMethod(%q): expected error, got nil", badMethod)
+			}
+			if err := AddServerReceivingCustomNotification(s, badMethod, serverNotifHandler); err == nil {
+				t.Errorf("AddServerReceivingCustomNotification(%q): expected error, got nil", badMethod)
+			}
+			if err := AddServerSendingCustomNotification[*params](s, badMethod); err == nil {
+				t.Errorf("AddServerSendingCustomNotification(%q): expected error, got nil", badMethod)
+			}
+			if err := AddClientReceivingCustomNotification(c, badMethod, clientNotifHandler); err == nil {
+				t.Errorf("AddClientReceivingCustomNotification(%q): expected error, got nil", badMethod)
+			}
+			if err := AddClientSendingCustomNotification[*params](c, badMethod); err == nil {
+				t.Errorf("AddClientSendingCustomNotification(%q): expected error, got nil", badMethod)
+			}
+		})
+	}
+
+	t.Run("nil handler", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
 		c := NewClient(testImpl, nil)
-		if err := AddSendingCustomMethod[*params, *result](c, "tools/call"); err == nil {
-			t.Fatal("AddSendingCustomMethod: expected error when shadowing a standard method, got nil")
+		if err := AddReceivingCustomMethod[*params, *result](s, "acme/req", nil); err == nil {
+			t.Error("AddReceivingCustomMethod(nil): expected error, got nil")
+		}
+		if err := AddReceivingCustomRequestHandler[*params, *result](s, "acme/req", nil); err == nil {
+			t.Error("AddReceivingCustomRequestHandler(nil): expected error, got nil")
+		}
+		if err := AddServerReceivingCustomNotification[*params](s, "acme/notify", nil); err == nil {
+			t.Error("AddServerReceivingCustomNotification(nil): expected error, got nil")
+		}
+		if err := AddClientReceivingCustomNotification[*params](c, "acme/notify", nil); err == nil {
+			t.Error("AddClientReceivingCustomNotification(nil): expected error, got nil")
 		}
 	})
 }
@@ -5167,6 +5163,241 @@ func TestCallCustomMethodTypedNilParams(t *testing.T) {
 	var typedNil *pingParams
 	if _, err := CallCustomMethod[*pingParams, *pingResult](ctx, cs, "acme/ping", typedNil); err != nil {
 		t.Fatalf("CallCustomMethod with typed-nil params: %v", err)
+	}
+}
+
+type customNoteParams struct {
+	ParamsBase
+	Text string `json:"text,omitempty"`
+}
+
+type customNoteDummyResult struct {
+	ResultBase
+}
+
+type receivedCustomNote struct {
+	id     jsonrpc.ID
+	params *customNoteParams
+}
+
+const (
+	testC2SCustomNotify = "com.example/client-note"
+	testS2CCustomNotify = "com.example/server-note"
+	testCustomReqMethod = "com.example/request"
+)
+
+func newCustomNotificationPair(t *testing.T, configure func(*Server, *Client)) (*ServerSession, *ClientSession, <-chan receivedCustomNote, <-chan receivedCustomNote) {
+	t.Helper()
+	ctx := t.Context()
+	serverGot := make(chan receivedCustomNote, 4)
+	clientGot := make(chan receivedCustomNote, 4)
+
+	s := NewServer(testImpl, nil)
+	c := NewClient(testImpl, nil)
+	must := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(AddServerReceivingCustomNotification(s, testC2SCustomNotify, func(_ context.Context, req *ServerRequest[*customNoteParams]) error {
+		serverGot <- receivedCustomNote{req.ID, req.Params}
+		return nil
+	}))
+	must(AddServerSendingCustomNotification[*customNoteParams](s, testS2CCustomNotify))
+	must(AddReceivingCustomMethod(s, testCustomReqMethod, func(context.Context, *ServerSession, *customNoteParams) (*customNoteDummyResult, error) {
+		return &customNoteDummyResult{}, nil
+	}))
+	must(AddClientSendingCustomNotification[*customNoteParams](c, testC2SCustomNotify))
+	must(AddClientReceivingCustomNotification(c, testS2CCustomNotify, func(_ context.Context, req *ClientRequest[*customNoteParams]) error {
+		clientGot <- receivedCustomNote{req.ID, req.Params}
+		return nil
+	}))
+	must(AddSendingCustomMethod[*customNoteParams, *customNoteDummyResult](c, testCustomReqMethod))
+	if configure != nil {
+		configure(s, c)
+	}
+
+	ct, st := NewInMemoryTransports()
+	ss, err := s.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+	cs, err := c.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20260728})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+	return ss, cs, serverGot, clientGot
+}
+
+func TestCustomNotifications(t *testing.T) {
+	ctx := t.Context()
+	ss, cs, serverGot, clientGot := newCustomNotificationPair(t, nil)
+
+	tests := []struct {
+		name    string
+		session Session
+		method  string
+		got     <-chan receivedCustomNote
+		params  *customNoteParams
+	}{
+		{
+			name:    "client to server",
+			session: cs,
+			method:  testC2SCustomNotify,
+			got:     serverGot,
+			params:  &customNoteParams{ParamsBase: ParamsBase{Meta: Meta{"com.example/nested": map[string]any{"k": "v"}}}, Text: "hello"},
+		},
+		{
+			name:    "server to client",
+			session: ss,
+			method:  testS2CCustomNotify,
+			got:     clientGot,
+			params:  &customNoteParams{ParamsBase: ParamsBase{Meta: Meta{"com.example/nested": map[string]any{"n": float64(42)}}}, Text: "world"},
+		},
+		{name: "client to server typed nil", session: cs, method: testC2SCustomNotify, got: serverGot, params: nil},
+		{name: "server to client typed nil", session: ss, method: testS2CCustomNotify, got: clientGot, params: nil},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := NotifyCustomMethod(ctx, tc.session, tc.method, tc.params); err != nil {
+				t.Fatalf("NotifyCustomMethod: %v", err)
+			}
+			select {
+			case got := <-tc.got:
+				if got.id.IsValid() {
+					t.Errorf("notification unexpectedly carried ID %v", got.id)
+				}
+				if diff := cmp.Diff(tc.params, got.params); diff != "" {
+					t.Errorf("params mismatch (-want +got):\n%s", diff)
+				}
+				if got.params != nil {
+					for _, key := range []string{MetaKeyProtocolVersion, MetaKeyClientInfo, MetaKeyClientCapabilities} {
+						if _, ok := got.params.GetMeta()[key]; ok {
+							t.Errorf("notification unexpectedly contained request-only _meta key %q", key)
+						}
+					}
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %q", tc.method)
+			}
+		})
+	}
+}
+
+func TestCustomNotificationErrors(t *testing.T) {
+	ctx := t.Context()
+	ss, cs, _, _ := newCustomNotificationPair(t, nil)
+	p := &customNoteParams{Text: "x"}
+
+	tests := []struct {
+		name    string
+		session Session
+		method  string
+	}{
+		{"empty method", cs, ""},
+		{"nil session", nil, testC2SCustomNotify},
+		{"client unregistered", cs, "com.example/unregistered"},
+		{"server unregistered", ss, "com.example/unregistered"},
+		{"standard request", cs, "tools/call"},
+		{"standard notification", cs, notificationProgress},
+		{"registered request", cs, testCustomReqMethod},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := NotifyCustomMethod(ctx, tc.session, tc.method, p); err == nil {
+				t.Errorf("NotifyCustomMethod(%q): expected error, got nil", tc.method)
+			}
+		})
+	}
+
+	if _, err := CallCustomMethod[*customNoteParams, *customNoteDummyResult](ctx, cs, testC2SCustomNotify, p); err == nil {
+		t.Error("CallCustomMethod(registered notification): expected error, got nil")
+	}
+
+	var raw customNoteDummyResult
+	err := cs.getConn().Call(ctx, testC2SCustomNotify, p).Await(ctx, &raw)
+	var wireErr *jsonrpc.Error
+	if !errors.As(err, &wireErr) || wireErr.Code != jsonrpc.CodeInvalidRequest {
+		t.Errorf("Call to notification method err = %v, want JSON-RPC CodeInvalidRequest (%d)", err, jsonrpc.CodeInvalidRequest)
+	}
+}
+
+func TestCustomNotificationMiddleware(t *testing.T) {
+	ctx := t.Context()
+	addMetaKey := func(p Params, k, v string) {
+		m := Meta{k: v}
+		for ek, ev := range p.GetMeta() {
+			m[ek] = ev
+		}
+		p.SetMeta(m)
+	}
+	sendMW := func(target, tag string) Middleware {
+		return func(next MethodHandler) MethodHandler {
+			return func(ctx context.Context, method string, req Request) (Result, error) {
+				if method == target {
+					p := req.GetParams().(*customNoteParams)
+					if p.Text == "drop" {
+						return nil, nil
+					}
+					addMetaKey(p, "com.example/send-mw", tag)
+				}
+				return next(ctx, method, req)
+			}
+		}
+	}
+	recvMW := func(target, tag string) Middleware {
+		return func(next MethodHandler) MethodHandler {
+			return func(ctx context.Context, method string, req Request) (Result, error) {
+				if method == target {
+					addMetaKey(req.GetParams(), "com.example/recv-mw", tag)
+				}
+				return next(ctx, method, req)
+			}
+		}
+	}
+
+	ss, cs, serverGot, clientGot := newCustomNotificationPair(t, func(s *Server, c *Client) {
+		c.AddSendingMiddleware(sendMW(testC2SCustomNotify, "c"))
+		s.AddReceivingMiddleware(recvMW(testC2SCustomNotify, "s"))
+		s.AddSendingMiddleware(sendMW(testS2CCustomNotify, "s"))
+		c.AddReceivingMiddleware(recvMW(testS2CCustomNotify, "c"))
+	})
+
+	tests := []struct {
+		name     string
+		session  Session
+		method   string
+		got      <-chan receivedCustomNote
+		wantMeta map[string]any
+	}{
+		{"client to server", cs, testC2SCustomNotify, serverGot, map[string]any{"com.example/send-mw": "c", "com.example/recv-mw": "s"}},
+		{"server to client", ss, testS2CCustomNotify, clientGot, map[string]any{"com.example/send-mw": "s", "com.example/recv-mw": "c"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := NotifyCustomMethod(ctx, tc.session, tc.method, &customNoteParams{Text: "drop"}); err != nil {
+				t.Fatalf("suppressed NotifyCustomMethod: %v", err)
+			}
+			if err := NotifyCustomMethod(ctx, tc.session, tc.method, &customNoteParams{Text: "keep"}); err != nil {
+				t.Fatalf("delivered NotifyCustomMethod: %v", err)
+			}
+			select {
+			case got := <-tc.got:
+				if got.params == nil || got.params.Text != "keep" {
+					t.Errorf("first delivered params = %+v, want Text=%q (suppressed notification leaked)", got.params, "keep")
+				}
+				if diff := cmp.Diff(tc.wantMeta, got.params.GetMeta()); diff != "" {
+					t.Errorf("_meta mismatch (-want +got):\n%s", diff)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %q through middleware", tc.method)
+			}
+		})
 	}
 }
 
@@ -5478,6 +5709,38 @@ func TestCustomMethodRegistrationPreservesReaders(t *testing.T) {
 			t.Fatal("registration changed a previously returned method map")
 		}
 		if _, ok := s.receivingMethodInfos()[method]; !ok {
+			t.Fatal("new reader did not see the registration")
+		}
+	})
+
+	t.Run("client receiving", func(t *testing.T) {
+		c := NewClient(testImpl, nil)
+		session := &ClientSession{client: c}
+		before := session.receivingMethodInfos()
+		if err := AddClientReceivingCustomNotification(c, method, func(context.Context, *ClientRequest[*ListToolsParams]) error {
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := before[method]; ok {
+			t.Fatal("registration changed a previously returned method map")
+		}
+		if _, ok := session.receivingMethodInfos()[method]; !ok {
+			t.Fatal("new reader did not see the registration")
+		}
+	})
+
+	t.Run("server sending", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		session := &ServerSession{server: s}
+		before := session.sendingMethodInfos()
+		if err := AddServerSendingCustomNotification[*ListToolsParams](s, method); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := before[method]; ok {
+			t.Fatal("registration changed a previously returned method map")
+		}
+		if _, ok := session.sendingMethodInfos()[method]; !ok {
 			t.Fatal("new reader did not see the registration")
 		}
 	})
