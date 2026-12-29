@@ -398,6 +398,12 @@ func (h *AuthorizationCodeHandler) Authorize(ctx context.Context, req *http.Requ
 	h.mu.RUnlock()
 	requestedScopes = authutil.UnionScopes(granted, requestedScopes)
 
+	authStyle := resolvedClientConfig.authStyle
+	if resolvedClientConfig.clientSecret == "" {
+		// Without a secret there is nothing to authenticate with: a public client
+		// sends its client_id in the request body (RFC 6749, section 4.1.3).
+		authStyle = oauth2.AuthStyleInParams
+	}
 	cfg := &oauth2.Config{
 		ClientID:     resolvedClientConfig.clientID,
 		ClientSecret: resolvedClientConfig.clientSecret,
@@ -405,7 +411,7 @@ func (h *AuthorizationCodeHandler) Authorize(ctx context.Context, req *http.Requ
 		Endpoint: oauth2.Endpoint{
 			AuthURL:   asm.AuthorizationEndpoint,
 			TokenURL:  asm.TokenEndpoint,
-			AuthStyle: resolvedClientConfig.authStyle,
+			AuthStyle: authStyle,
 		},
 		RedirectURL: h.config.RedirectURL,
 		Scopes:      requestedScopes,
