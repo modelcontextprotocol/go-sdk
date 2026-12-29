@@ -5127,6 +5127,94 @@ func TestAddCustomMethodRejectsStandardMethods(t *testing.T) {
 	})
 }
 
+// TestAddCustomMethodRejectsKindChange verifies that re-registering a custom
+// method with the opposite wire kind (request vs. notification) is rejected.
+// Changing the kind under an in-flight CallCustomMethod/NotifyCustomMethod
+// would otherwise race defaultSendingMethodHandler and either panic at the
+// (nil).(R) type assertion in handleSend[R] or turn a notification into a
+// call waiting for a response that never comes. Aligns with SEP-3371 §3371.3
+// ("extension points MUST NOT let an extension change a registered method's
+// types"); same-kind replacement (request→request, notification→notification)
+// is still permitted.
+func TestAddCustomMethodRejectsKindChange(t *testing.T) {
+	type params struct{ ParamsBase }
+	type result struct{ ResultBase }
+
+	reqHandler := func(context.Context, *ServerSession, *params) (*result, error) {
+		return &result{}, nil
+	}
+	serverNotifHandler := func(context.Context, *ServerRequest[*params]) error { return nil }
+
+	t.Run("client send request then notification", func(t *testing.T) {
+		c := NewClient(testImpl, nil)
+		if err := AddSendingCustomMethod[*params, *result](c, "acme/x"); err != nil {
+			t.Fatal(err)
+		}
+		if err := AddClientSendingCustomNotification[*params](c, "acme/x"); err == nil {
+			t.Error("AddClientSendingCustomNotification over existing request: expected error, got nil")
+		}
+	})
+
+	t.Run("client send notification then request", func(t *testing.T) {
+		c := NewClient(testImpl, nil)
+		if err := AddClientSendingCustomNotification[*params](c, "acme/x"); err != nil {
+			t.Fatal(err)
+		}
+		if err := AddSendingCustomMethod[*params, *result](c, "acme/x"); err == nil {
+			t.Error("AddSendingCustomMethod over existing notification: expected error, got nil")
+		}
+	})
+
+	t.Run("server receive request then notification", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		if err := AddReceivingCustomMethod(s, "acme/x", reqHandler); err != nil {
+			t.Fatal(err)
+		}
+		if err := AddServerReceivingCustomNotification(s, "acme/x", serverNotifHandler); err == nil {
+			t.Error("AddServerReceivingCustomNotification over existing request: expected error, got nil")
+		}
+	})
+
+	t.Run("server receive notification then request", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		if err := AddServerReceivingCustomNotification(s, "acme/x", serverNotifHandler); err != nil {
+			t.Fatal(err)
+		}
+		if err := AddReceivingCustomMethod(s, "acme/x", reqHandler); err == nil {
+			t.Error("AddReceivingCustomMethod over existing notification: expected error, got nil")
+		}
+	})
+
+	t.Run("same kind replace still allowed", func(t *testing.T) {
+		c := NewClient(testImpl, nil)
+		s := NewServer(testImpl, nil)
+		if err := AddSendingCustomMethod[*params, *result](c, "acme/req"); err != nil {
+			t.Fatal(err)
+		}
+		if err := AddSendingCustomMethod[*params, *result](c, "acme/req"); err != nil {
+			t.Errorf("re-registering request as request: %v", err)
+		}
+		if err := AddClientSendingCustomNotification[*params](c, "acme/note"); err != nil {
+			t.Fatal(err)
+		}
+		if err := AddClientSendingCustomNotification[*params](c, "acme/note"); err != nil {
+			t.Errorf("re-registering notification as notification: %v", err)
+		}
+		if err := AddReceivingCustomMethod(s, "acme/req", reqHandler); err != nil {
+			t.Fatal(err)
+		}
+		if err := AddReceivingCustomMethod(s, "acme/req", reqHandler); err != nil {
+			t.Errorf("re-registering server request as request: %v", err)
+		}
+		if err := AddServerReceivingCustomNotification(s, "acme/note", serverNotifHandler); err != nil {
+			t.Fatal(err)
+		}
+		if err := AddServerReceivingCustomNotification(s, "acme/note", serverNotifHandler); err != nil {
+			t.Errorf("re-registering server notification as notification: %v", err)
+		}
+	})
+}
+
 // TestCallCustomMethodTypedNilParams exercises the typed-nil params path.
 // User param types embed ParamsBase, so the inherited isNil forwarder would
 // dereference a typed-nil outer if injectRequestMeta were called with it.
@@ -5299,6 +5387,8 @@ func TestCustomNotificationErrors(t *testing.T) {
 	}{
 		{"empty method", cs, ""},
 		{"nil session", nil, testC2SCustomNotify},
+		{"typed nil ClientSession", (*ClientSession)(nil), testC2SCustomNotify},
+		{"typed nil ServerSession", (*ServerSession)(nil), testS2CCustomNotify},
 		{"client unregistered", cs, "com.example/unregistered"},
 		{"server unregistered", ss, "com.example/unregistered"},
 		{"standard request", cs, "tools/call"},

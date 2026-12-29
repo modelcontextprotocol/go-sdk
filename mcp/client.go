@@ -1758,6 +1758,9 @@ func AddSendingCustomMethod[P paramsPtr[PT], R Result, PT any](
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if existing, ok := c.sendMethods[method]; ok && existing.flags&notification != 0 {
+		return fmt.Errorf("mcp: AddSendingCustomMethod: %q is already registered as a notification; re-registering with a different kind is not allowed", method)
+	}
 	c.sendMethods = maps.Clone(c.sendMethods)
 	c.sendMethods[method] = mi
 	return nil
@@ -1781,6 +1784,9 @@ func AddClientSendingCustomNotification[P paramsPtr[PT], PT any](
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if existing, ok := c.sendMethods[method]; ok && existing.flags&notification == 0 {
+		return fmt.Errorf("mcp: AddClientSendingCustomNotification: %q is already registered as a request; re-registering with a different kind is not allowed", method)
+	}
 	c.sendMethods = maps.Clone(c.sendMethods)
 	c.sendMethods[method] = methodInfo{flags: notification}
 	return nil

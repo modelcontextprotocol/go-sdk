@@ -2669,6 +2669,13 @@ func (s *Server) addReceivingCustomMethod(apiName, method string, info methodInf
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if existing, ok := s.receiveMethods[method]; ok && (existing.flags&notification) != (info.flags&notification) {
+		existingKind := "request"
+		if existing.flags&notification != 0 {
+			existingKind = "notification"
+		}
+		return fmt.Errorf("mcp: %s: %q is already registered as a %s; re-registering with a different kind is not allowed", apiName, method, existingKind)
+	}
 	s.receiveMethods = maps.Clone(s.receiveMethods)
 	s.receiveMethods[method] = info
 	return nil
