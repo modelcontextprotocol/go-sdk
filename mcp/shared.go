@@ -207,9 +207,15 @@ func NotifyCustomMethod[P paramsPtr[PT], PT any](
 	var registerHint string
 	switch s := session.(type) {
 	case *ClientSession:
+		if s == nil {
+			return fmt.Errorf("mcp: NotifyCustomMethod: nil or unsupported session %T", session)
+		}
 		req = newClientRequest(s, orZero[Params](params))
 		registerHint = "AddClientSendingCustomNotification"
 	case *ServerSession:
+		if s == nil {
+			return fmt.Errorf("mcp: NotifyCustomMethod: nil or unsupported session %T", session)
+		}
 		req = newServerRequest(s, orZero[Params](params))
 		registerHint = "AddServerSendingCustomNotification"
 	default:
