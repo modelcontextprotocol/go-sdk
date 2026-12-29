@@ -67,6 +67,7 @@ func TestIsPrivateOrReserved(t *testing.T) {
 		{"::ffff:192.168.0.1", true},
 		// IPv4/IPv6 translation forms must not bypass the same ranges.
 		{"64:ff9b::a9fe:a9fe", true},
+		{"64:ff9b::7f00:1", true},
 		{"64:ff9b::a9fe:a9fe%eth0", true},
 		{"64:ff9b:1:fffe::a9fe:a9fe", true},
 		{"64:ff9b:1:fffe::a9fe:a9fe%eth0", true},

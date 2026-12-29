@@ -52,6 +52,9 @@ func IsPrivateOrReserved(ip netip.Addr) bool {
 	if nat64WellKnown.Contains(unzonedIP) {
 		address := unzonedIP.As16()
 		ip = netip.AddrFrom4([4]byte{address[12], address[13], address[14], address[15]})
+		if ip.IsLoopback() {
+			return true
+		}
 	}
 	if ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() ||
