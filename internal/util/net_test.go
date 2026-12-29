@@ -65,6 +65,13 @@ func TestIsPrivateOrReserved(t *testing.T) {
 		// IPv4-mapped IPv6 of a private address must also be caught.
 		{"::ffff:10.0.0.1", true},
 		{"::ffff:192.168.0.1", true},
+		// IPv4/IPv6 translation forms must not bypass the same ranges.
+		{"64:ff9b::a9fe:a9fe", true},
+		{"64:ff9b::7f00:1", true},
+		{"64:ff9b::a9fe:a9fe%eth0", true},
+		{"64:ff9b:1:fffe::a9fe:a9fe", true},
+		{"64:ff9b:1:fffe::a9fe:a9fe%eth0", true},
+		{"64:ff9b:1:fffe::5db8:d822", true},
 		// Loopback is intentionally NOT reserved here (policy handled elsewhere).
 		{"127.0.0.1", false},
 		{"::1", false},
@@ -72,6 +79,8 @@ func TestIsPrivateOrReserved(t *testing.T) {
 		{"8.8.8.8", false},
 		{"1.1.1.1", false},
 		{"2606:4700:4700::1111", false},
+		{"64:ff9b::5db8:d822", false},
+		{"64:ff9b::5db8:d822%eth0", false},
 		// Just outside CGNAT.
 		{"100.63.255.255", false},
 		{"100.128.0.0", false},
