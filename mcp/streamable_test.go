@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"net"
@@ -411,6 +412,106 @@ func TestStreamableStatelessKeepaliveRace(t *testing.T) {
 		})
 		_ = cs.Close()
 	}
+}
+
+// TestStreamableStatelessServerKeepAliveSkipped verifies that ServerOptions.KeepAlive
+// does not issue server-to-client ping RPCs or close stateless Streamable HTTP
+// sessions (including pre-2026-07-28 requests) when a tool call exceeds KeepAlive.
+// See #1649.
+func TestStreamableStatelessServerKeepAliveSkipped(t *testing.T) {
+	for _, threshold := range []int{1, 3} {
+		t.Run(fmt.Sprintf("threshold=%d", threshold), func(t *testing.T) {
+			ctx := t.Context()
+			var logBuf syncBuffer
+			logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+			server := NewServer(testImpl, &ServerOptions{
+				KeepAlive:                 25 * time.Millisecond,
+				KeepAliveFailureThreshold: threshold,
+				Logger:                    logger,
+			})
+			AddTool(server, &Tool{Name: "slow"},
+				func(ctx context.Context, _ *CallToolRequest, _ struct{}) (*CallToolResult, any, error) {
+					select {
+					case <-time.After(120 * time.Millisecond):
+						return &CallToolResult{Content: []Content{&TextContent{Text: "ok"}}}, nil, nil
+					case <-ctx.Done():
+						return nil, nil, ctx.Err()
+					}
+				})
+
+			handler := NewStreamableHTTPHandler(
+				func(*http.Request) *Server { return server },
+				&StreamableHTTPOptions{Stateless: true},
+			)
+			httpServer := httptest.NewServer(mustNotPanic(t, handler))
+			defer httpServer.Close()
+
+			cs, err := NewClient(testImpl, nil).Connect(ctx, &StreamableClientTransport{
+				Endpoint: httpServer.URL,
+			}, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+			if err != nil {
+				t.Fatalf("Connect() failed: %v", err)
+			}
+			defer cs.Close()
+
+			res, err := cs.CallTool(ctx, &CallToolParams{Name: "slow"})
+			if err != nil {
+				t.Fatalf("CallTool(slow) failed: %v", err)
+			}
+			if len(res.Content) != 1 {
+				t.Fatalf("CallTool(slow) content len = %d, want 1", len(res.Content))
+			}
+			tc, ok := res.Content[0].(*TextContent)
+			if !ok || tc.Text != "ok" {
+				t.Fatalf("CallTool(slow) content[0] = %#v, want TextContent{Text: \"ok\"}", res.Content[0])
+			}
+			if logs := logBuf.String(); strings.Contains(logs, "keepalive ping failed") {
+				t.Errorf("unexpected keepalive warning logs on stateless session:\n%s", logs)
+			}
+		})
+	}
+
+	t.Run("wrapped_transport", func(t *testing.T) {
+		ctx := t.Context()
+		server := NewServer(testImpl, &ServerOptions{KeepAlive: time.Hour})
+
+		tests := []struct {
+			name          string
+			transport     *StreamableServerTransport
+			wantKeepAlive bool
+		}{
+			{
+				name:          "stateless_flag",
+				transport:     &StreamableServerTransport{SessionID: "id", Stateless: true},
+				wantKeepAlive: false,
+			},
+			{
+				name:          "empty_session_id",
+				transport:     &StreamableServerTransport{},
+				wantKeepAlive: false,
+			},
+			{
+				name:          "stateful",
+				transport:     &StreamableServerTransport{SessionID: "stateful-id"},
+				wantKeepAlive: true,
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				wrapped := &LoggingTransport{Transport: tc.transport, Writer: io.Discard}
+				ss, err := server.Connect(ctx, wrapped, nil)
+				if err != nil {
+					t.Fatalf("Connect() failed: %v", err)
+				}
+				defer ss.Close()
+
+				if got := ss.keepaliveCancel != nil; got != tc.wantKeepAlive {
+					t.Errorf("keepalive started = %v, want %v", got, tc.wantKeepAlive)
+				}
+			})
+		}
+	})
 }
 
 // TestClientReplay verifies that the client can recover from a mid-stream
