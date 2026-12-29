@@ -1018,6 +1018,12 @@ func (c *streamableServerConn) SessionID() string {
 	return c.sessionID
 }
 
+// isStateless reports whether this connection cannot initiate server-to-client
+// JSON-RPC requests (either configured as stateless or lacking a session ID).
+func (c *streamableServerConn) isStateless() bool {
+	return c.stateless || c.sessionID == ""
+}
+
 // propagateCancellation implements [cancellationPropagator]. It returns true
 // when this connection is bound to a single HTTP request whose lifetime
 // should drive request-handler cancellation — for example, a stateless POST
@@ -2084,7 +2090,7 @@ func (c *streamableServerConn) Write(ctx context.Context, msg jsonrpc.Message) e
 		return err
 	}
 
-	if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() && (c.stateless || c.sessionID == "") {
+	if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() && c.isStateless() {
 		// Requests aren't possible with stateless servers, or when there's no session ID.
 		return fmt.Errorf("%w: stateless servers cannot make requests", jsonrpc2.ErrRejected)
 	}
