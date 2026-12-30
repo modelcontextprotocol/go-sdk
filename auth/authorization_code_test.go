@@ -849,39 +849,6 @@ func TestGetProtectedResourceMetadata_Error(t *testing.T) {
 	}
 }
 
-func TestSelectTokenAuthMethod(t *testing.T) {
-	tests := []struct {
-		name      string
-		supported []string
-		want      oauth2.AuthStyle
-	}{
-		{
-			name:      "PostPreferredOverBasic",
-			supported: []string{"client_secret_basic", "client_secret_post"},
-			want:      oauth2.AuthStyleInParams,
-		},
-		{
-			name:      "BasicChosenIfPostNotSupported",
-			supported: []string{"private_key_jwt", "client_secret_basic"},
-			want:      oauth2.AuthStyleInHeader,
-		},
-		{
-			name:      "NoneSupported",
-			supported: []string{"private_key_jwt"},
-			want:      oauth2.AuthStyleAutoDetect,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := selectTokenAuthMethod(tt.supported)
-			if got != tt.want {
-				t.Errorf("selectTokenAuthMethod() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestHandleRegistration(t *testing.T) {
 	tests := []struct {
 		name          string

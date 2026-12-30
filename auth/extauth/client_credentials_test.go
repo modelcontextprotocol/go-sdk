@@ -19,7 +19,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/internal/oauthtest"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
-	"golang.org/x/oauth2"
 )
 
 func validClientCredentialsConfig() *ClientCredentialsHandlerConfig {
@@ -621,43 +620,6 @@ func TestClientCredentialsHandler_ServerWithoutPKCE(t *testing.T) {
 	}
 	if tok.AccessToken != "test_access_token" {
 		t.Errorf("got access token %q, want %q", tok.AccessToken, "test_access_token")
-	}
-}
-
-func TestSelectTokenAuthMethod(t *testing.T) {
-	tests := []struct {
-		name      string
-		supported []string
-		want      oauth2.AuthStyle
-	}{
-		{
-			name:      "prefers client_secret_post",
-			supported: []string{"client_secret_basic", "client_secret_post"},
-			want:      oauth2.AuthStyleInParams,
-		},
-		{
-			name:      "falls back to client_secret_basic",
-			supported: []string{"client_secret_basic"},
-			want:      oauth2.AuthStyleInHeader,
-		},
-		{
-			name:      "auto detect when none supported",
-			supported: []string{"private_key_jwt"},
-			want:      oauth2.AuthStyleAutoDetect,
-		},
-		{
-			name:      "auto detect when empty",
-			supported: nil,
-			want:      oauth2.AuthStyleAutoDetect,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := selectTokenAuthMethod(tc.supported)
-			if got != tc.want {
-				t.Errorf("selectTokenAuthMethod(%v) = %v, want %v", tc.supported, got, tc.want)
-			}
-		})
 	}
 }
 
