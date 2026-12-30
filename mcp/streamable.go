@@ -2626,7 +2626,9 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 		return err
 	}
 
-	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && c.oauthHandler != nil {
+	challenged := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+	attempted, _ := ctx.Value(connectAuthAttemptKey{}).(*atomic.Bool)
+	if challenged && c.oauthHandler != nil && (attempted == nil || !attempted.Swap(true)) {
 		if err := c.oauthHandler.Authorize(ctx, req, resp); err != nil {
 			// If the caller's context was cancelled while we were running the
 			// authorization flow, treat the connection as failed so subsequent
@@ -2647,7 +2649,7 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 			// Wrap with ErrRejected so the jsonrpc2 connection doesn't set writeErr
 			// and permanently break the connection.
 			// Wrap the authorization error as well for client inspection.
-			return fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, err)
+			return fmt.Errorf("%s: %w: %w: %w", requestSummary, jsonrpc2.ErrRejected, errAuthorizationFailed, err)
 		}
 		// Retry the request after successful authorization.
 		_, resp, err = doRequest()
@@ -2888,6 +2890,11 @@ func (c *streamableClientConn) handleSSE(ctx context.Context, requestSummary str
 		}
 	}
 }
+
+type connectAuthAttemptKey struct{}
+
+// errAuthorizationFailed marks an error returned by OAuthHandler.Authorize.
+var errAuthorizationFailed = errors.New("authorization failed")
 
 // checkResponse checks the status code of the provided response, and
 // translates it into an error if the request was unsuccessful.

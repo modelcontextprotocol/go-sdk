@@ -333,6 +333,9 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 		// Per SEP-2575, try the stateless server/discover RPC first. If the server
 		// signals it doesn't support it, fall back to the legacy initialize
 		// handshake.
+		// Share one authorization attempt across discovery and the legacy
+		// handshake. Later RPCs use their own contexts and can authorize again.
+		ctx = context.WithValue(ctx, connectAuthAttemptKey{}, new(atomic.Bool))
 		discoverCtx := context.WithValue(ctx, protocolVersionContextKey{}, protocolVersion)
 		// We try to discover the server's capabilities. If the server rejects the
 		// requested version but specifies which versions it supports, we negotiate
@@ -380,8 +383,14 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 					}
 				}
 			}
+			// Stop if the authorization handler itself failed. A server can
+			// reject discovery but allow initialize with the same credentials.
+			if errors.Is(err, errAuthorizationFailed) {
+				_ = cs.Close()
+				return nil, err
+			}
 			// Per the spec, fall back to the legacy initialize handshake on any
-			// non-modern error from server/discover.
+			// other non-modern error from server/discover.
 			break
 		}
 		// Use the latest legacy protocol version for the fallback initialize.
