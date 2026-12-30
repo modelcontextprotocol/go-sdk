@@ -695,6 +695,9 @@ func validateRequestMeta(req *jsonrpc.Request, supportedVersions []string) (*val
 type Request interface {
 	isRequest()
 	GetSession() Session
+	// GetParams returns the request parameters. When the JSON-RPC "params"
+	// member was omitted, the returned interface may hold a typed nil pointer;
+	// call [HasParams] before inspecting or calling methods on the result.
 	GetParams() Params
 	// GetExtra returns the Extra field for ServerRequests, and nil for ClientRequests.
 	GetExtra() *RequestExtra
