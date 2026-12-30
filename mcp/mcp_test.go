@@ -5127,92 +5127,143 @@ func TestAddCustomMethodRejectsStandardMethods(t *testing.T) {
 	})
 }
 
-// TestAddCustomMethodRejectsKindChange verifies that re-registering a custom
-// method with the opposite wire kind (request vs. notification) is rejected.
-// Changing the kind under an in-flight CallCustomMethod/NotifyCustomMethod
-// would otherwise race defaultSendingMethodHandler and either panic at the
-// (nil).(R) type assertion in handleSend[R] or turn a notification into a
-// call waiting for a response that never comes. Aligns with SEP-3371 §3371.3
-// ("extension points MUST NOT let an extension change a registered method's
-// types"); same-kind replacement (request→request, notification→notification)
-// is still permitted.
-func TestAddCustomMethodRejectsKindChange(t *testing.T) {
+func TestAddCustomMethodRejectsDuplicates(t *testing.T) {
 	type params struct{ ParamsBase }
 	type result struct{ ResultBase }
 
 	reqHandler := func(context.Context, *ServerSession, *params) (*result, error) {
 		return &result{}, nil
 	}
-	serverNotifHandler := func(context.Context, *ServerRequest[*params]) error { return nil }
+	serverNotif := func(context.Context, *ServerRequest[*params]) error { return nil }
+	clientNotif := func(context.Context, *ClientRequest[*params]) error { return nil }
 
-	t.Run("client send request then notification", func(t *testing.T) {
-		c := NewClient(testImpl, nil)
-		if err := AddSendingCustomMethod[*params, *result](c, "acme/x"); err != nil {
-			t.Fatal(err)
-		}
-		if err := AddClientSendingCustomNotification[*params](c, "acme/x"); err == nil {
-			t.Error("AddClientSendingCustomNotification over existing request: expected error, got nil")
-		}
-	})
+	tests := []struct {
+		name   string
+		first  func(*Server, *Client) error
+		second func(*Server, *Client) error
+	}{
+		{
+			name:   "client send request then request",
+			first:  func(_ *Server, c *Client) error { return AddSendingCustomMethod[*params, *result](c, "acme/x") },
+			second: func(_ *Server, c *Client) error { return AddSendingCustomMethod[*params, *result](c, "acme/x") },
+		},
+		{
+			name:   "client send request then notification",
+			first:  func(_ *Server, c *Client) error { return AddSendingCustomMethod[*params, *result](c, "acme/x") },
+			second: func(_ *Server, c *Client) error { return AddClientSendingCustomNotification[*params](c, "acme/x") },
+		},
+		{
+			name:   "client send notification then request",
+			first:  func(_ *Server, c *Client) error { return AddClientSendingCustomNotification[*params](c, "acme/x") },
+			second: func(_ *Server, c *Client) error { return AddSendingCustomMethod[*params, *result](c, "acme/x") },
+		},
+		{
+			name:   "client send notification then notification",
+			first:  func(_ *Server, c *Client) error { return AddClientSendingCustomNotification[*params](c, "acme/x") },
+			second: func(_ *Server, c *Client) error { return AddClientSendingCustomNotification[*params](c, "acme/x") },
+		},
+		{
+			name: "client receive notification then notification",
+			first: func(_ *Server, c *Client) error {
+				return AddClientReceivingCustomNotification(c, "acme/x", clientNotif)
+			},
+			second: func(_ *Server, c *Client) error {
+				return AddClientReceivingCustomNotification(c, "acme/x", clientNotif)
+			},
+		},
+		{
+			name:   "server receive request then request",
+			first:  func(s *Server, _ *Client) error { return AddReceivingCustomMethod(s, "acme/x", reqHandler) },
+			second: func(s *Server, _ *Client) error { return AddReceivingCustomMethod(s, "acme/x", reqHandler) },
+		},
+		{
+			name:  "server receive request then notification",
+			first: func(s *Server, _ *Client) error { return AddReceivingCustomMethod(s, "acme/x", reqHandler) },
+			second: func(s *Server, _ *Client) error {
+				return AddServerReceivingCustomNotification(s, "acme/x", serverNotif)
+			},
+		},
+		{
+			name: "server receive notification then request",
+			first: func(s *Server, _ *Client) error {
+				return AddServerReceivingCustomNotification(s, "acme/x", serverNotif)
+			},
+			second: func(s *Server, _ *Client) error { return AddReceivingCustomMethod(s, "acme/x", reqHandler) },
+		},
+		{
+			name: "server receive notification then notification",
+			first: func(s *Server, _ *Client) error {
+				return AddServerReceivingCustomNotification(s, "acme/x", serverNotif)
+			},
+			second: func(s *Server, _ *Client) error {
+				return AddServerReceivingCustomNotification(s, "acme/x", serverNotif)
+			},
+		},
+		{
+			name:   "server send notification then notification",
+			first:  func(s *Server, _ *Client) error { return AddServerSendingCustomNotification[*params](s, "acme/x") },
+			second: func(s *Server, _ *Client) error { return AddServerSendingCustomNotification[*params](s, "acme/x") },
+		},
+	}
 
-	t.Run("client send notification then request", func(t *testing.T) {
-		c := NewClient(testImpl, nil)
-		if err := AddClientSendingCustomNotification[*params](c, "acme/x"); err != nil {
-			t.Fatal(err)
-		}
-		if err := AddSendingCustomMethod[*params, *result](c, "acme/x"); err == nil {
-			t.Error("AddSendingCustomMethod over existing notification: expected error, got nil")
-		}
-	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewServer(testImpl, nil)
+			c := NewClient(testImpl, nil)
+			if err := tc.first(s, c); err != nil {
+				t.Fatalf("first registration: %v", err)
+			}
+			if err := tc.second(s, c); err == nil {
+				t.Error("second registration: expected error, got nil")
+			}
+		})
+	}
+}
 
-	t.Run("server receive request then notification", func(t *testing.T) {
-		s := NewServer(testImpl, nil)
-		if err := AddReceivingCustomMethod(s, "acme/x", reqHandler); err != nil {
-			t.Fatal(err)
-		}
-		if err := AddServerReceivingCustomNotification(s, "acme/x", serverNotifHandler); err == nil {
-			t.Error("AddServerReceivingCustomNotification over existing request: expected error, got nil")
-		}
-	})
+func TestAddCustomMethodOverrideCompat(t *testing.T) {
+	defer func(old string) { allowcustommethodoverride = old }(allowcustommethodoverride)
+	allowcustommethodoverride = "1"
 
-	t.Run("server receive notification then request", func(t *testing.T) {
-		s := NewServer(testImpl, nil)
-		if err := AddServerReceivingCustomNotification(s, "acme/x", serverNotifHandler); err != nil {
-			t.Fatal(err)
-		}
-		if err := AddReceivingCustomMethod(s, "acme/x", reqHandler); err == nil {
-			t.Error("AddReceivingCustomMethod over existing notification: expected error, got nil")
-		}
-	})
+	type params struct{ ParamsBase }
+	type result struct{ ResultBase }
+	reqHandler := func(context.Context, *ServerSession, *params) (*result, error) { return &result{}, nil }
+	serverNotif := func(context.Context, *ServerRequest[*params]) error { return nil }
 
-	t.Run("same kind replace still allowed", func(t *testing.T) {
-		c := NewClient(testImpl, nil)
-		s := NewServer(testImpl, nil)
-		if err := AddSendingCustomMethod[*params, *result](c, "acme/req"); err != nil {
-			t.Fatal(err)
-		}
-		if err := AddSendingCustomMethod[*params, *result](c, "acme/req"); err != nil {
-			t.Errorf("re-registering request as request: %v", err)
-		}
-		if err := AddClientSendingCustomNotification[*params](c, "acme/note"); err != nil {
-			t.Fatal(err)
-		}
-		if err := AddClientSendingCustomNotification[*params](c, "acme/note"); err != nil {
-			t.Errorf("re-registering notification as notification: %v", err)
-		}
-		if err := AddReceivingCustomMethod(s, "acme/req", reqHandler); err != nil {
-			t.Fatal(err)
-		}
-		if err := AddReceivingCustomMethod(s, "acme/req", reqHandler); err != nil {
-			t.Errorf("re-registering server request as request: %v", err)
-		}
-		if err := AddServerReceivingCustomNotification(s, "acme/note", serverNotifHandler); err != nil {
-			t.Fatal(err)
-		}
-		if err := AddServerReceivingCustomNotification(s, "acme/note", serverNotifHandler); err != nil {
-			t.Errorf("re-registering server notification as notification: %v", err)
-		}
-	})
+	c := NewClient(testImpl, nil)
+	s := NewServer(testImpl, nil)
+
+	if err := AddSendingCustomMethod[*params, *result](c, "acme/req"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddSendingCustomMethod[*params, *result](c, "acme/req"); err != nil {
+		t.Errorf("AddSendingCustomMethod override failed with compat flag: %v", err)
+	}
+	if err := AddReceivingCustomMethod(s, "acme/req", reqHandler); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddReceivingCustomMethod(s, "acme/req", reqHandler); err != nil {
+		t.Errorf("AddReceivingCustomMethod override failed with compat flag: %v", err)
+	}
+
+	// Notifications still reject duplicates and cannot be overwritten by requests.
+	if err := AddClientSendingCustomNotification[*params](c, "acme/note"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddClientSendingCustomNotification[*params](c, "acme/note"); err == nil {
+		t.Error("AddClientSendingCustomNotification duplicate: expected error, got nil")
+	}
+	if err := AddSendingCustomMethod[*params, *result](c, "acme/note"); err == nil {
+		t.Error("AddSendingCustomMethod over notification: expected error, got nil")
+	}
+	if err := AddServerReceivingCustomNotification(s, "acme/note", serverNotif); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddServerReceivingCustomNotification(s, "acme/note", serverNotif); err == nil {
+		t.Error("AddServerReceivingCustomNotification duplicate: expected error, got nil")
+	}
+	if err := AddReceivingCustomMethod(s, "acme/note", reqHandler); err == nil {
+		t.Error("AddReceivingCustomMethod over notification: expected error, got nil")
+	}
 }
 
 // TestCallCustomMethodTypedNilParams exercises the typed-nil params path.

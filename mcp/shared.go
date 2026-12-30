@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -40,6 +41,11 @@ import (
 // See the documentation for the mcpgodebug package for instructions how to enable it.
 // The option will be removed in a future version of the SDK.
 var nointernalerrorcode = mcpgodebug.Value("nointernalerrorcode")
+
+// allowcustommethodoverride, when set to "1" via MCPGODEBUG, restores the
+// pre-1.10 behavior where AddSendingCustomMethod, AddReceivingCustomMethod, and
+// AddReceivingCustomRequestHandler replace an existing custom request.
+var allowcustommethodoverride = mcpgodebug.Value("allowcustommethodoverride")
 
 const (
 	// latestProtocolVersion is the latest protocol version that this version of
@@ -186,6 +192,27 @@ func isStandardMethod(method string) bool {
 	_, inServer := serverMethodInfos[method]
 	_, inClient := clientMethodInfos[method]
 	return inServer || inClient
+}
+
+func registerCustomMethod(apiName, method string, mu *sync.Mutex, methods *map[string]methodInfo, info methodInfo, allowOverride bool) error {
+	if method == "" {
+		return fmt.Errorf("mcp: %s: empty method name", apiName)
+	}
+	if isStandardMethod(method) {
+		return fmt.Errorf("mcp: %s: %q shadows a standard MCP method", apiName, method)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if existing, ok := (*methods)[method]; ok {
+		// Legacy override (MCPGODEBUG=allowcustommethodoverride=1) only applies
+		// to existing custom requests and must never overwrite a notification.
+		if !allowOverride || existing.flags&notification != 0 {
+			return fmt.Errorf("mcp: %s: %q is already registered", apiName, method)
+		}
+	}
+	*methods = maps.Clone(*methods)
+	(*methods)[method] = info
+	return nil
 }
 
 // NotifyCustomMethod sends a custom (non-standard) JSON-RPC notification on

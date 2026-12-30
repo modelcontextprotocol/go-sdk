@@ -2643,9 +2643,8 @@ func paginateList[P listParams, R listResult[T], T any](fs *featureSet[T], pageS
 //	    return err
 //	}
 //
-// AddReceivingCustomMethod returns an error if method is the name of a
-// standard MCP method. Registering the same custom method twice replaces the
-// previous handler.
+// AddReceivingCustomMethod returns an error if method is empty, shadows a
+// standard MCP method, is already registered, or handler is nil.
 func AddReceivingCustomMethod[P paramsPtr[T], R Result, T any](
 	s *Server,
 	method string,
@@ -2659,30 +2658,11 @@ func AddReceivingCustomMethod[P paramsPtr[T], R Result, T any](
 	})
 }
 
-func (s *Server) addReceivingCustomMethod(apiName, method string, info methodInfo) error {
-	if method == "" {
-		return fmt.Errorf("mcp: %s: empty method name", apiName)
-	}
-	if isStandardMethod(method) {
-		return fmt.Errorf("mcp: %s: %q shadows a standard MCP method", apiName, method)
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if existing, ok := s.receiveMethods[method]; ok && (existing.flags&notification) != (info.flags&notification) {
-		existingKind := "request"
-		if existing.flags&notification != 0 {
-			existingKind = "notification"
-		}
-		return fmt.Errorf("mcp: %s: %q is already registered as a %s; re-registering with a different kind is not allowed", apiName, method, existingKind)
-	}
-	s.receiveMethods = maps.Clone(s.receiveMethods)
-	s.receiveMethods[method] = info
-	return nil
-}
-
 // AddReceivingCustomRequestHandler registers a custom method with access to
 // the full request, including transport-specific request information.
+//
+// AddReceivingCustomRequestHandler returns an error if method is empty, shadows
+// a standard MCP method, is already registered, or handler is nil.
 func AddReceivingCustomRequestHandler[P paramsPtr[T], R Result, T any](
 	s *Server, method string, handler func(context.Context, *ServerRequest[P]) (R, error),
 ) error {
@@ -2690,15 +2670,14 @@ func AddReceivingCustomRequestHandler[P paramsPtr[T], R Result, T any](
 		return fmt.Errorf("mcp: AddReceivingCustomMethod: nil handler")
 	}
 	typed := typedServerMethodHandler[P, R](handler)
-	return s.addReceivingCustomMethod("AddReceivingCustomMethod", method, newServerMethodInfo(typed, missingParamsOK))
+	return registerCustomMethod("AddReceivingCustomMethod", method, &s.mu, &s.receiveMethods, newServerMethodInfo(typed, missingParamsOK), allowcustommethodoverride == "1")
 }
 
 // AddServerReceivingCustomNotification registers a handler for a custom
 // (non-standard) JSON-RPC notification received from a client.
 //
 // AddServerReceivingCustomNotification returns an error if method is empty,
-// shadows a standard MCP method, or handler is nil. Registering the same custom
-// method twice replaces the previous handler.
+// shadows a standard MCP method, is already registered, or handler is nil.
 func AddServerReceivingCustomNotification[P paramsPtr[T], T any](
 	s *Server, method string, handler func(context.Context, *ServerRequest[P]) error,
 ) error {
@@ -2708,28 +2687,17 @@ func AddServerReceivingCustomNotification[P paramsPtr[T], T any](
 	typed := typedServerMethodHandler[P, Result](func(ctx context.Context, req *ServerRequest[P]) (Result, error) {
 		return nil, handler(ctx, req)
 	})
-	return s.addReceivingCustomMethod("AddServerReceivingCustomNotification", method, newServerMethodInfo(typed, notification|missingParamsOK))
+	return registerCustomMethod("AddServerReceivingCustomNotification", method, &s.mu, &s.receiveMethods, newServerMethodInfo(typed, notification|missingParamsOK), false)
 }
 
 // AddServerSendingCustomNotification registers a custom (non-standard) JSON-RPC
 // notification that s may send to a client via [NotifyCustomMethod].
 //
-// AddServerSendingCustomNotification returns an error if method is empty or
-// shadows a standard MCP method. Registering the same method twice replaces the
-// previous registration.
+// AddServerSendingCustomNotification returns an error if method is empty,
+// shadows a standard MCP method, or is already registered.
 func AddServerSendingCustomNotification[P paramsPtr[PT], PT any](
 	s *Server,
 	method string,
 ) error {
-	if method == "" {
-		return fmt.Errorf("mcp: AddServerSendingCustomNotification: empty method name")
-	}
-	if isStandardMethod(method) {
-		return fmt.Errorf("mcp: AddServerSendingCustomNotification: %q shadows a standard MCP method", method)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sendMethods = maps.Clone(s.sendMethods)
-	s.sendMethods[method] = methodInfo{flags: notification}
-	return nil
+	return registerCustomMethod("AddServerSendingCustomNotification", method, &s.mu, &s.sendMethods, methodInfo{flags: notification}, false)
 }

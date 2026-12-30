@@ -1736,60 +1736,30 @@ func paginate[P listParams, R listResult[T], T any](ctx context.Context, params 
 //	result, err := mcp.CallCustomMethod[*SearchParams, *SearchResult](
 //	    ctx, cs, "acme/search", &SearchParams{Query: "hello"})
 //
-// AddSendingCustomMethod returns an error if method is the name of a standard
-// MCP method. Registering the same method twice replaces the previous
-// registration.
+// AddSendingCustomMethod returns an error if method is empty, shadows a
+// standard MCP method, or is already registered.
 func AddSendingCustomMethod[P paramsPtr[PT], R Result, PT any](
 	c *Client,
 	method string,
 ) error {
-	if method == "" {
-		return fmt.Errorf("mcp: AddSendingCustomMethod: empty method name")
-	}
-	if isStandardMethod(method) {
-		return fmt.Errorf("mcp: AddSendingCustomMethod: %q shadows a standard MCP method", method)
-	}
-
 	mi := methodInfo{
 		newResult: func() Result {
 			return reflect.New(reflect.TypeFor[R]().Elem()).Interface().(R)
 		},
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if existing, ok := c.sendMethods[method]; ok && existing.flags&notification != 0 {
-		return fmt.Errorf("mcp: AddSendingCustomMethod: %q is already registered as a notification; re-registering with a different kind is not allowed", method)
-	}
-	c.sendMethods = maps.Clone(c.sendMethods)
-	c.sendMethods[method] = mi
-	return nil
+	return registerCustomMethod("AddSendingCustomMethod", method, &c.mu, &c.sendMethods, mi, allowcustommethodoverride == "1")
 }
 
 // AddClientSendingCustomNotification registers a custom (non-standard) JSON-RPC
 // notification that c may send to a server via [NotifyCustomMethod].
 //
-// AddClientSendingCustomNotification returns an error if method is empty or
-// shadows a standard MCP method. Registering the same method twice replaces the
-// previous registration.
+// AddClientSendingCustomNotification returns an error if method is empty,
+// shadows a standard MCP method, or is already registered.
 func AddClientSendingCustomNotification[P paramsPtr[PT], PT any](
 	c *Client,
 	method string,
 ) error {
-	if method == "" {
-		return fmt.Errorf("mcp: AddClientSendingCustomNotification: empty method name")
-	}
-	if isStandardMethod(method) {
-		return fmt.Errorf("mcp: AddClientSendingCustomNotification: %q shadows a standard MCP method", method)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if existing, ok := c.sendMethods[method]; ok && existing.flags&notification == 0 {
-		return fmt.Errorf("mcp: AddClientSendingCustomNotification: %q is already registered as a request; re-registering with a different kind is not allowed", method)
-	}
-	c.sendMethods = maps.Clone(c.sendMethods)
-	c.sendMethods[method] = methodInfo{flags: notification}
-	return nil
+	return registerCustomMethod("AddClientSendingCustomNotification", method, &c.mu, &c.sendMethods, methodInfo{flags: notification}, false)
 }
 
 // CallCustomMethod sends a custom (non-standard) JSON-RPC method to the
@@ -1828,28 +1798,17 @@ func CallCustomMethod[P paramsPtr[PT], R Result, PT any](
 // (non-standard) JSON-RPC notification received from a server.
 //
 // AddClientReceivingCustomNotification returns an error if method is empty,
-// shadows a standard MCP method, or handler is nil. Registering the same custom
-// method twice replaces the previous handler.
+// shadows a standard MCP method, is already registered, or handler is nil.
 func AddClientReceivingCustomNotification[P paramsPtr[T], T any](
 	c *Client,
 	method string,
 	handler func(context.Context, *ClientRequest[P]) error,
 ) error {
-	if method == "" {
-		return fmt.Errorf("mcp: AddClientReceivingCustomNotification: empty method name")
-	}
 	if handler == nil {
 		return fmt.Errorf("mcp: AddClientReceivingCustomNotification: nil handler")
-	}
-	if isStandardMethod(method) {
-		return fmt.Errorf("mcp: AddClientReceivingCustomNotification: %q shadows a standard MCP method", method)
 	}
 	typed := typedClientMethodHandler[P, Result](func(ctx context.Context, req *ClientRequest[P]) (Result, error) {
 		return nil, handler(ctx, req)
 	})
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.receiveMethods = maps.Clone(c.receiveMethods)
-	c.receiveMethods[method] = newClientMethodInfo(typed, notification|missingParamsOK)
-	return nil
+	return registerCustomMethod("AddClientReceivingCustomNotification", method, &c.mu, &c.receiveMethods, newClientMethodInfo(typed, notification|missingParamsOK), false)
 }
