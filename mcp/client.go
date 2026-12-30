@@ -85,9 +85,6 @@ func NewClient(impl *Implementation, options *ClientOptions) *Client {
 		sendMethods:             sendMethods,
 		receiveMethods:          receiveMethods,
 	}
-	if opts.MultiRoundTrip == nil || !opts.MultiRoundTrip.Disabled {
-		c.AddSendingMiddleware(clientMultiRoundTripMiddleware())
-	}
 	return c
 }
 
@@ -1140,8 +1137,12 @@ func (cs *ClientSession) handle(ctx context.Context, req *jsonrpc.Request) (any,
 
 func (cs *ClientSession) sendingMethodHandler() MethodHandler {
 	cs.client.mu.Lock()
-	defer cs.client.mu.Unlock()
-	return cs.client.sendingMethodHandler_
+	h := cs.client.sendingMethodHandler_
+	cs.client.mu.Unlock()
+	if cs.client.opts.MultiRoundTrip == nil || !cs.client.opts.MultiRoundTrip.Disabled {
+		return clientMultiRoundTripMiddleware()(h)
+	}
+	return h
 }
 
 func (cs *ClientSession) receivingMethodHandler() MethodHandler {

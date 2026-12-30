@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -666,54 +667,68 @@ func TestMultiRoundTrip_ContentWithRequestState(t *testing.T) {
 	}
 }
 
-// TestMultiRoundTrip_UnsupportedRetryParamsType verifies that the client
-// retry loop reports an explicit error when the params carry a type it
-// cannot build retry params for, instead of silently resending the request
-// unchanged until the retry cap.
-func TestMultiRoundTrip_UnsupportedRetryParamsType(t *testing.T) {
-	ctx := context.Background()
+func TestMultiRoundTrip_SendingMiddlewareSeesEveryRound(t *testing.T) {
+	ctx := t.Context()
 
+	var serverRounds []any
 	srv := NewServer(testImpl, nil)
-	AddTool(srv, &Tool{Name: "act"}, func(ctx context.Context, req *CallToolRequest, input struct{}) (*CallToolResult, any, error) {
-		return &CallToolResult{
-			InputRequests: InputRequestMap{"confirm": &ElicitParams{Message: "Sure?"}},
-			RequestState:  "state-1",
-		}, nil, nil
+	AddTool(srv, &Tool{Name: "act"}, func(_ context.Context, req *CallToolRequest, _ struct{}) (*CallToolResult, any, error) {
+		serverRounds = append(serverRounds, req.Params.GetMeta()["round"])
+		if len(req.Params.InputResponses) == 0 {
+			return &CallToolResult{
+				InputRequests: InputRequestMap{"confirm": &ElicitParams{Message: "Sure?"}},
+				RequestState:  "s1",
+			}, nil, nil
+		}
+		return &CallToolResult{Content: []Content{&TextContent{Text: "done"}}}, nil, nil
 	})
 
 	st, ct := NewInMemoryTransports()
-	ss, err := srv.Connect(t.Context(), st, nil)
+	ss, err := srv.Connect(ctx, st, nil)
 	if err != nil {
-		t.Fatalf("server.Connect() error = %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ss.Close() })
 
+	var seenNeedsInput []bool
 	c := NewClient(testImpl, &ClientOptions{
 		ElicitationHandler: func(_ context.Context, _ *ElicitRequest) (*ElicitResult, error) {
 			return &ElicitResult{Action: "accept"}, nil
 		},
 	})
-	// Sending middleware added here wraps outside the multi-round-trip
-	// middleware installed at client construction, so the retry loop sees
-	// the substituted params type.
 	c.AddSendingMiddleware(func(next MethodHandler) MethodHandler {
 		return func(ctx context.Context, method string, req Request) (Result, error) {
-			if method == methodCallTool {
-				cs := req.GetSession().(*ClientSession)
-				req = newClientRequest[Params](cs, wrappedCallToolParams{req.GetParams().(*CallToolParams)})
+			if method != methodCallTool {
+				return next(ctx, method, req)
 			}
-			return next(ctx, method, req)
+			m := maps.Clone(req.GetParams().GetMeta())
+			if m == nil {
+				m = Meta{}
+			}
+			m["round"] = len(seenNeedsInput) + 1
+			req.GetParams().SetMeta(m)
+
+			res, err := next(ctx, method, req)
+			if err == nil {
+				seenNeedsInput = append(seenNeedsInput, res.(*CallToolResult).NeedsInput())
+			}
+			return res, err
 		}
 	})
-	cs, err := c.Connect(t.Context(), ct, nil)
+	cs, err := c.Connect(ctx, ct, nil)
 	if err != nil {
-		t.Fatalf("client.Connect() error = %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cs.Close() })
 
-	_, err = cs.CallTool(ctx, &CallToolParams{Name: "act"})
-	if err == nil || !strings.Contains(err.Error(), "unsupported params type") {
-		t.Fatalf("CallTool() error = %v, want unsupported params type error", err)
+	if _, err := cs.CallTool(ctx, &CallToolParams{Name: "act"}); err != nil {
+		t.Fatalf("CallTool: %v", err)
+	}
+	if diff := cmp.Diff([]bool{true, false}, seenNeedsInput); diff != "" {
+		t.Errorf("NeedsInput per round mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]any{float64(1), float64(2)}, serverRounds); diff != "" {
+		t.Errorf("server received rounds mismatch (-want +got):\n%s", diff)
 	}
 }
 

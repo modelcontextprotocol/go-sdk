@@ -250,9 +250,8 @@ func createMessageParamsToWithTools(p *CreateMessageParams) *CreateMessageWithTo
 // gating on them (for example an elicitation confirmation) would treat the
 // new call as already answered.
 //
-// An unrecognized params type is an error. It cannot occur on the server
-// side, but client sending middleware runs before the retry loop and may
-// substitute its own params.
+// An unrecognized params type returns an error instead of silently retrying
+// with unchanged params.
 func setMultiRoundTripRetryParams(method string, req Request, responses InputResponseMap, state string) (Request, error) {
 	var retryParams Params
 	switch p := req.GetParams().(type) {
