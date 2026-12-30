@@ -18,6 +18,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
+// validateParamHeaders checks the Mcp-Param headers of a tools/call request
+// against the x-mcp-header annotations in tool's input schema.
+func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) error {
+	return validateParamBindings(header, msg, extractParamHeaderAnnotations(tool))
+}
+
 func TestExtractName(t *testing.T) {
 	tests := []struct {
 		name     string
