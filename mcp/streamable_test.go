@@ -518,8 +518,6 @@ func TestStreamableStatelessServerKeepAliveSkipped(t *testing.T) {
 // network failure and receive replayed messages (if replay is configured). It
 // uses a proxy that is killed and restarted to simulate a recoverable network
 // outage.
-//
-// TODO: Until we have a way to clean up abandoned sessions, this test will leak goroutines (see #499)
 func TestClientReplay(t *testing.T) {
 	for _, test := range []clientReplayTest{
 		{"default", 0, true},
@@ -566,12 +564,14 @@ func testClientReplay(t *testing.T, test clientReplayTest) {
 			return new(CallToolResult), nil, nil
 		})
 
-	realServer := httptest.NewServer(mustNotPanic(t, NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{
+	handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{
 		EventStore: NewMemoryEventStore(nil), // necessary for replay
-	})))
+	})
+	realServer := httptest.NewServer(mustNotPanic(t, handler))
 	t.Cleanup(func() {
 		t.Log("Closing real HTTP server")
 		realServer.Close()
+		handler.closeAll()
 	})
 	realServerURL, err := url.Parse(realServer.URL)
 	if err != nil {
