@@ -448,7 +448,8 @@ requests.
 > ([SEP-2577](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging)).
 > It remains fully functional during the deprecation window (at least twelve
 > months). The SDK continues to support logging for compatibility. Servers
-> should migrate to stderr logging (for STDIO transports) or OpenTelemetry.
+> should migrate to stderr logging (for STDIO transports) or OpenTelemetry
+> (see [Tracing](#tracing)).
 
 MCP servers can send logging messages to MCP clients.
 (This form of logging is distinct from server-side logging, where the
@@ -488,6 +489,32 @@ Call [`ClientSession.SetLoggingLevel`](https://pkg.go.dev/github.com/modelcontex
 > in the `Meta` of each request that should receive log messages.
 
 %include ../../mcp/server_example_test.go logging -
+
+### Tracing
+
+The SDK doesn't have a built-in dependency on OpenTelemetry. However, servers can continue a client's
+trace by using a receiving middleware
+([`Server.AddReceivingMiddleware`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp#Server.AddReceivingMiddleware)).
+Clients implementing [SEP-414](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/414)
+pass W3C trace context (`traceparent`, `tracestate` and `baggage`) in the
+request's `_meta` field. The middleware can extract this context using an OpenTelemetry
+propagator and use it as the parent context when creating the server span.
+
+To do this, the middleware needs access to a few request details:
+
+- [`HasParams`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp#HasParams):
+  Check this before calling `req.GetParams().GetMeta()`. Some requests don't include params,
+  and accessing them without checking can cause a panic.
+- [`Request.GetID`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp#Request):
+  Returns the JSON-RPC request ID. Notifications don't have an ID,
+  so this returns an invalid ID.
+- [`ServerRequest.ProtocolVersion`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp#ServerRequest.ProtocolVersion):
+  Returns the protocol version associated with the request. Since this isn't
+  exposed through the `Request` interface, middleware needs a type assertion to access it.
+
+For span names and attributes, refer to the OpenTelemetry
+[semantic conventions for MCP](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/mcp/README.md).
+These conventions are still evolving, so expect them to change.
 
 ## Capabilities
 
