@@ -568,20 +568,6 @@ type resolvedClientConfig struct {
 	secretExpiresAt time.Time
 }
 
-func selectTokenAuthMethod(supported []string) oauth2.AuthStyle {
-	prefOrder := []string{
-		// Preferred in OAuth 2.1 draft: https://www.ietf.org/archive/id/draft-ietf-oauth-v2-1-14.html#name-client-secret.
-		"client_secret_post",
-		"client_secret_basic",
-	}
-	for _, method := range prefOrder {
-		if slices.Contains(supported, method) {
-			return authMethodToStyle(method)
-		}
-	}
-	return oauth2.AuthStyleAutoDetect
-}
-
 func authMethodToStyle(method string) oauth2.AuthStyle {
 	switch method {
 	case "client_secret_post":
@@ -620,7 +606,7 @@ func (h *AuthorizationCodeHandler) handleRegistration(ctx context.Context, asm *
 		if preCfg.Issuer != "" && !authutil.IssuersEqual(preCfg.Issuer, asm.Issuer) {
 			return nil, fmt.Errorf("authorization server issuer %q does not match pre-registered credentials issuer %q", asm.Issuer, preCfg.Issuer)
 		}
-		authStyle := selectTokenAuthMethod(asm.TokenEndpointAuthMethodsSupported)
+		authStyle := authutil.SelectTokenAuthMethod(asm.TokenEndpointAuthMethodsSupported)
 		clientSecret := ""
 		if preCfg.ClientSecretAuth != nil {
 			clientSecret = preCfg.ClientSecretAuth.ClientSecret
