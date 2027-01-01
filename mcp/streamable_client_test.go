@@ -2259,6 +2259,256 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 	}
 }
 
+// TestStreamableClientJSONResponseErrorChain verifies the error chain returned
+// to the caller when a 200 application/json response to a call cannot be read
+// or decoded. On 2026-07-28 only the call fails; on older protocol versions the
+// connection fails, and the cause must survive both paths.
+func TestStreamableClientJSONResponseErrorChain(t *testing.T) {
+	ctx := context.Background()
+
+	isUnexpectedEOF := func(err error) bool { return errors.Is(err, io.ErrUnexpectedEOF) }
+	// The response failed to decode on the client, so the error must not look
+	// like a JSON-RPC error sent by the server.
+	isNotWireError := func(err error) bool {
+		var wireErr *jsonrpc.Error
+		return !errors.As(err, &wireErr)
+	}
+
+	tests := []struct {
+		name            string
+		protocolVersion string
+		header          header // extra headers for the tools/call response
+		body            string
+		wantMsg         string
+		check           func(error) bool
+	}{
+		{
+			// The server declares a longer body than it sends, so the
+			// connection is closed mid-body.
+			name:            "truncated body",
+			protocolVersion: protocolVersion20260728,
+			header:          header{"Content-Length": "1000"},
+			body:            `{"jsonrpc":"2.0","id":`,
+			wantMsg:         "failed to read body: unexpected EOF",
+			check:           isUnexpectedEOF,
+		},
+		{
+			name:            "truncated body (legacy protocol)",
+			protocolVersion: protocolVersion20251125,
+			header:          header{"Content-Length": "1000"},
+			body:            `{"jsonrpc":"2.0","id":`,
+			wantMsg:         "failed to read body: unexpected EOF",
+			check:           isUnexpectedEOF,
+		},
+		// The decode error is deliberately not wrapped (see handleJSON). These
+		// cases guard against wrapping it.
+		{
+			name:            "response without ID",
+			protocolVersion: protocolVersion20260728,
+			body:            `{"jsonrpc":"2.0"}`,
+			wantMsg:         "failed to decode response",
+			check:           isNotWireError,
+		},
+		{
+			name:            "response without ID (legacy protocol)",
+			protocolVersion: protocolVersion20251125,
+			body:            `{"jsonrpc":"2.0"}`,
+			wantMsg:         "failed to decode response",
+			check:           isNotWireError,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			callHeader := header{"Content-Type": "application/json"}
+			for k, v := range test.header {
+				callHeader[k] = v
+			}
+			fake := &fakeStreamableServer{
+				t: t,
+				responses: fakeResponses{
+					{"POST", "", methodDiscover, ""}: {
+						header: header{"Content-Type": "application/json"},
+						responseFunc: func(r *jsonrpc.Request) (string, int) {
+							return jsonBody(t, resp(r.ID.Raw().(int64), discoverResult, nil)), http.StatusOK
+						},
+						wantProtocolVersion: protocolVersion20260728,
+						optional:            true,
+					},
+					{"POST", "", methodInitialize, ""}: {
+						header: header{"Content-Type": "application/json"},
+						responseFunc: func(r *jsonrpc.Request) (string, int) {
+							return jsonBody(t, &jsonrpc.Response{ID: r.ID, Result: mustMarshal(initResult)}), http.StatusOK
+						},
+						optional: true,
+					},
+					{"POST", "", notificationInitialized, ""}: {
+						status:              http.StatusAccepted,
+						wantProtocolVersion: protocolVersion20251125,
+						optional:            true,
+					},
+					{"POST", "", methodCallTool, ""}: {
+						header: callHeader,
+						body:   test.body,
+					},
+				},
+			}
+
+			httpServer := httptest.NewServer(fake)
+			defer httpServer.Close()
+
+			transport := &StreamableClientTransport{
+				Endpoint:             httpServer.URL,
+				DisableStandaloneSSE: true,
+			}
+			client := NewClient(testImpl, nil)
+			session, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: test.protocolVersion})
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			defer session.Close()
+
+			_, err = session.CallTool(ctx, &CallToolParams{Name: "tool"})
+			if err == nil {
+				t.Fatal("CallTool succeeded unexpectedly, want error")
+			}
+			if !test.check(err) {
+				t.Errorf("CallTool returned an unexpected error chain: %v", err)
+			}
+			legacy := test.protocolVersion < protocolVersion20260728
+			if got := errors.Is(err, ErrConnectionClosed); got != legacy {
+				t.Errorf("errors.Is(err, ErrConnectionClosed) = %v, want %v (err = %v)", got, legacy, err)
+			}
+			if !strings.Contains(err.Error(), test.wantMsg) {
+				t.Errorf("CallTool error = %q, want containing %q", err, test.wantMsg)
+			}
+		})
+	}
+}
+
+// TestStreamableClientCancelDuringJSONBody verifies that cancelling a call
+// while its application/json response body is being read fails only that call.
+// On older protocol versions it must not fail the connection, and in
+// particular must not put the call's context.Canceled into the errors of other
+// calls.
+func TestStreamableClientCancelDuringJSONBody(t *testing.T) {
+	for _, protocolVersion := range []string{protocolVersion20260728, protocolVersion20251125} {
+		t.Run(protocolVersion, func(t *testing.T) {
+			ctx := context.Background()
+
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseHandlers := func() { releaseOnce.Do(func() { close(release) }) }
+			var callsServed atomic.Int32
+			fake := &fakeStreamableServer{
+				t: t,
+				responses: fakeResponses{
+					{"POST", "", methodDiscover, ""}: {
+						header: header{"Content-Type": "application/json"},
+						responseFunc: func(r *jsonrpc.Request) (string, int) {
+							return jsonBody(t, resp(r.ID.Raw().(int64), discoverResult, nil)), http.StatusOK
+						},
+						wantProtocolVersion: protocolVersion20260728,
+						optional:            true,
+					},
+					{"POST", "", methodInitialize, ""}: {
+						header: header{"Content-Type": "application/json"},
+						responseFunc: func(r *jsonrpc.Request) (string, int) {
+							return jsonBody(t, &jsonrpc.Response{ID: r.ID, Result: mustMarshal(initResult)}), http.StatusOK
+						},
+						optional: true,
+					},
+					{"POST", "", notificationInitialized, ""}: {
+						status:              http.StatusAccepted,
+						wantProtocolVersion: protocolVersion20251125,
+						optional:            true,
+					},
+					{"POST", "", notificationCancelled, ""}: {
+						status:   http.StatusAccepted,
+						optional: true,
+					},
+					{"POST", "", methodCallTool, ""}: {
+						header: header{"Content-Type": "application/json", "X-Test-Call": "1"},
+						responseFunc: func(r *jsonrpc.Request) (string, int) {
+							if callsServed.Add(1) == 1 {
+								// Send part of the body, then hold the response open.
+								return `{"jsonrpc":"2.0",`, http.StatusOK
+							}
+							return jsonBody(t, resp(r.ID.Raw().(int64), &CallToolResult{}, nil)), http.StatusOK
+						},
+						done: release,
+					},
+				},
+			}
+
+			httpServer := httptest.NewServer(fake)
+			defer httpServer.Close()
+			// Runs before httpServer.Close, which would otherwise wait forever for
+			// the held handler if the test fails early.
+			defer releaseHandlers()
+
+			// Signal once the first tools/call response headers have arrived, so
+			// that the call is cancelled while its body is being read. Signal
+			// again when that body is closed, which happens once handleJSON has
+			// finished reading.
+			gotHeaders := make(chan struct{})
+			bodyClosed := make(chan struct{})
+			var once sync.Once
+			httpClient := &http.Client{
+				Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					resp, err := http.DefaultTransport.RoundTrip(req)
+					if err == nil && resp.Header.Get("X-Test-Call") != "" {
+						once.Do(func() {
+							resp.Body = &closeNotifyBody{ReadCloser: resp.Body, closed: bodyClosed}
+							close(gotHeaders)
+						})
+					}
+					return resp, err
+				}),
+			}
+			transport := &StreamableClientTransport{
+				Endpoint:             httpServer.URL,
+				HTTPClient:           httpClient,
+				DisableStandaloneSSE: true,
+			}
+			client := NewClient(testImpl, nil)
+			session, err := client.Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: protocolVersion})
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			defer session.Close()
+
+			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			go func() {
+				<-gotHeaders
+				cancel()
+			}()
+			if _, err := session.CallTool(callCtx, &CallToolParams{Name: "tool"}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("first CallTool error = %v, want context.Canceled", err)
+			}
+			<-bodyClosed
+			releaseHandlers()
+
+			if _, err := session.CallTool(ctx, &CallToolParams{Name: "tool"}); err != nil {
+				t.Errorf("second CallTool failed: %v (cancelling a call should not fail the connection)", err)
+			}
+		})
+	}
+}
+
+type closeNotifyBody struct {
+	io.ReadCloser
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (b *closeNotifyBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(func() { close(b.closed) })
+	return err
+}
+
 // TestStreamableClient_StatelessSubscriptionsListen404 verifies that in stateless mode
 // (protocol 2026-07-28), when a server rejects subscriptions/listen with 404 (e.g. Copilot MCP server),
 // the client connection survives and subsequent RPCs (such as tools/list) succeed.

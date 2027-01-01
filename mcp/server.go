@@ -116,6 +116,11 @@ type ServerOptions struct {
 	// If non-zero, defines an interval for regular "ping" requests.
 	// If the peer fails to respond to pings originating from the keepalive check,
 	// the session is automatically closed.
+	//
+	// KeepAlive has no effect on stateless sessions (such as
+	// [StreamableHTTPOptions.Stateless] or [StreamableServerTransport] with an
+	// empty SessionID), which cannot initiate server-to-client requests; use
+	// [StreamableHTTPOptions.StreamKeepAlive] for stateless SSE heartbeats.
 	KeepAlive time.Duration
 	// KeepAliveFailureThreshold is the number of consecutive keepalive ping
 	// failures tolerated before the session is closed. A value of 0 or 1
@@ -199,6 +204,9 @@ type ServerOptions struct {
 	//
 	// It is called once per such result, after the corresponding handler has
 	// returned, with c holding the values that handler produced.
+	//
+	// The request need not carry params: use [HasParams] before inspecting
+	// [Request.GetParams].
 	SetCacheable func(ctx context.Context, req Request, c *Cacheable)
 
 	// SupportedProtocolVersions, if non-empty, restricts the protocol versions
@@ -1615,11 +1623,17 @@ func (s *Server) Connect(ctx context.Context, t Transport, opts *ServerSessionOp
 
 	// Start keepalive before returning the session to avoid race conditions with Close.
 	// This is safe because the spec allows sending pings before initialization (see ServerSession.handle for details).
-	if s.opts.KeepAlive > 0 {
+	// Skip keepalive on stateless sessions, which cannot initiate server-to-client requests.
+	if s.opts.KeepAlive > 0 && !isStatelessConn(ss.mcpConn) {
 		ss.startKeepalive(ss.server.opts.KeepAlive)
 	}
 
 	return ss, nil
+}
+
+func isStatelessConn(conn Connection) bool {
+	c, ok := unwrapConn[*streamableServerConn](conn)
+	return ok && c.isStateless()
 }
 
 // TODO: (nit) move all ServerSession methods below the ServerSession declaration.
@@ -2660,6 +2674,7 @@ func AddReceivingCustomRequestHandler[P paramsPtr[T], R Result, T any](s *Server
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.receiveMethods = maps.Clone(s.receiveMethods)
 	s.receiveMethods[method] = newServerMethodInfo(typed, missingParamsOK)
 	return nil
 }

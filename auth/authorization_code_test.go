@@ -1977,3 +1977,97 @@ func TestResourceMetadataURLFromChallengesFallsBackToOtherSchemes(t *testing.T) 
 		t.Errorf("resourceMetadataURLFromChallenges() = %q, want %q", got, want)
 	}
 }
+
+// TestAuthorize_PublicClientTokenRequest verifies that a client without a
+// secret identifies itself with client_id in the body of the token request
+// (RFC 6749, section 4.1.3), and is not sent as HTTP Basic credentials with an
+// empty password.
+func TestAuthorize_PublicClientTokenRequest(t *testing.T) {
+	const redirectURL = "http://localhost:12345/callback"
+	for _, tt := range []struct {
+		name         string
+		config       AuthorizationCodeHandlerConfig
+		wantClientID string
+	}{
+		{
+			name:         "preregistered",
+			config:       AuthorizationCodeHandlerConfig{PreregisteredClient: &oauthex.ClientCredentials{ClientID: "public_client"}},
+			wantClientID: "public_client",
+		},
+		{
+			name: "client ID metadata document",
+			config: AuthorizationCodeHandlerConfig{
+				ClientIDMetadataDocumentConfig: &ClientIDMetadataDocumentConfig{URL: "https://client.example.com/metadata.json"},
+			},
+			wantClientID: "https://client.example.com/metadata.json",
+		},
+		{
+			name: "dynamic registration",
+			config: AuthorizationCodeHandlerConfig{
+				DynamicClientRegistrationConfig: &DynamicClientRegistrationConfig{Metadata: &oauthex.ClientRegistrationMetadata{
+					RedirectURIs:            []string{redirectURL},
+					TokenEndpointAuthMethod: "none",
+				}},
+			},
+			wantClientID: "registered_client",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
+			writeJSON := func(w http.ResponseWriter, status int, body string) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				fmt.Fprint(w, body)
+			}
+			mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, http.StatusOK, fmt.Sprintf(`{
+					"issuer": %[1]q,
+					"authorization_endpoint": "%[1]s/authorize",
+					"token_endpoint": "%[1]s/token",
+					"registration_endpoint": "%[1]s/register",
+					"response_types_supported": ["code"],
+					"code_challenge_methods_supported": ["S256"],
+					"client_id_metadata_document_supported": true,
+					"token_endpoint_auth_methods_supported": ["client_secret_basic", "none"]
+				}`, server.URL))
+			})
+			mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
+				// The server issues no secret and does not echo
+				// token_endpoint_auth_method.
+				writeJSON(w, http.StatusCreated, fmt.Sprintf(`{"client_id": "registered_client", "redirect_uris": [%q]}`, redirectURL))
+			})
+			mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+				if auth := r.Header.Get("Authorization"); auth != "" {
+					t.Errorf("token request of a client without a secret has Authorization header %q", auth)
+				}
+				if got := r.PostFormValue("client_id"); got != tt.wantClientID {
+					t.Errorf("token request has client_id %q in its body, want %q", got, tt.wantClientID)
+					writeJSON(w, http.StatusUnauthorized, `{"error": "invalid_client"}`)
+					return
+				}
+				writeJSON(w, http.StatusOK, `{"access_token": "access", "token_type": "Bearer", "expires_in": 3600}`)
+			})
+
+			config := tt.config
+			config.RedirectURL = redirectURL
+			config.AuthorizationCodeFetcher = func(ctx context.Context, args *AuthorizationArgs) (*AuthorizationResult, error) {
+				u, err := url.Parse(args.URL)
+				if err != nil {
+					return nil, err
+				}
+				return &AuthorizationResult{Code: "code", State: u.Query().Get("state")}, nil
+			}
+			handler, err := NewAuthorizationCodeHandler(&config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, server.URL+"/mcp", nil)
+			resp := &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: http.NoBody, Request: req}
+			if err := handler.Authorize(t.Context(), req, resp); err != nil {
+				t.Errorf("Authorize failed: %v", err)
+			}
+		})
+	}
+}
