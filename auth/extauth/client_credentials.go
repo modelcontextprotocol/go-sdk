@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 
@@ -163,7 +162,7 @@ func (h *ClientCredentialsHandler) Authorize(ctx context.Context, req *http.Requ
 		ClientSecret:   creds.ClientSecretAuth.ClientSecret,
 		TokenURL:       asm.TokenEndpoint,
 		Scopes:         requestedScopes,
-		AuthStyle:      selectTokenAuthMethod(asm.TokenEndpointAuthMethodsSupported),
+		AuthStyle:      authutil.SelectTokenAuthMethod(asm.TokenEndpointAuthMethodsSupported),
 		EndpointParams: url.Values{"resource": {prm.Resource}},
 	}
 
@@ -288,25 +287,4 @@ func scopesFromChallenges(cs []oauthex.Challenge) []string {
 		}
 	}
 	return nil
-}
-
-// selectTokenAuthMethod selects the preferred token endpoint auth method based on
-// the authorization server's supported methods. Prefers client_secret_post over
-// client_secret_basic per the OAuth 2.1 draft.
-func selectTokenAuthMethod(supported []string) oauth2.AuthStyle {
-	prefOrder := []string{
-		"client_secret_post",
-		"client_secret_basic",
-	}
-	for _, method := range prefOrder {
-		if slices.Contains(supported, method) {
-			switch method {
-			case "client_secret_post":
-				return oauth2.AuthStyleInParams
-			case "client_secret_basic":
-				return oauth2.AuthStyleInHeader
-			}
-		}
-	}
-	return oauth2.AuthStyleAutoDetect
 }

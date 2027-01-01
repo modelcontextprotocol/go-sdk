@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/internal/authutil"
 	"github.com/modelcontextprotocol/go-sdk/internal/util"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/oauth2"
@@ -249,7 +250,7 @@ func exchangeJWTBearer(
 		},
 	}
 	if clientCreds.ClientSecretAuth != nil {
-		cfg.Endpoint.AuthStyle = selectTokenAuthMethod(meta.TokenEndpointAuthMethodsSupported)
+		cfg.Endpoint.AuthStyle = authutil.SelectTokenAuthMethod(meta.TokenEndpointAuthMethodsSupported)
 		cfg.ClientSecret = clientCreds.ClientSecretAuth.ClientSecret
 	}
 
