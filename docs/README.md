@@ -57,6 +57,7 @@ protocol.
 1. [Utilities](server.md#utilities)
     1. [Completion](server.md#completion)
     1. [Logging](server.md#logging)
+    1. [Tracing](server.md#tracing)
     1. [Pagination](server.md#pagination)
 
 # TroubleShooting
