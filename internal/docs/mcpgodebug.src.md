@@ -31,6 +31,12 @@ Options listed below were added and will be removed in the 1.12.0 version of the
   `UnsupportedProtocolVersionData` payload that lists the supported versions
   and the requested one.
 
+- `allowcustommethodoverride` added. If set to `1`, `AddSendingCustomMethod`,
+  `AddReceivingCustomMethod`, and `AddReceivingCustomRequestHandler` replace an
+  existing custom request registration instead of returning an error, restoring
+  the previous behavior. The default behavior was changed to reject duplicate
+  custom method and notification registrations.
+
 ### 1.9.0
 
 Options listed below were added and will be removed in the 1.11.0 version of the SDK.

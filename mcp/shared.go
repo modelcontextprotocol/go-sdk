@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -40,6 +41,11 @@ import (
 // See the documentation for the mcpgodebug package for instructions how to enable it.
 // The option will be removed in a future version of the SDK.
 var nointernalerrorcode = mcpgodebug.Value("nointernalerrorcode")
+
+// allowcustommethodoverride, when set to "1" via MCPGODEBUG, restores the
+// pre-1.10 behavior where AddSendingCustomMethod, AddReceivingCustomMethod, and
+// AddReceivingCustomRequestHandler replace an existing custom request.
+var allowcustommethodoverride = mcpgodebug.Value("allowcustommethodoverride")
 
 const (
 	// latestProtocolVersion is the latest protocol version that this version of
@@ -180,6 +186,79 @@ func handleNotify(ctx context.Context, method string, req Request) error {
 	mh := req.GetSession().sendingMethodHandler()
 	_, err := mh(ctx, method, req)
 	return err
+}
+
+func isStandardMethod(method string) bool {
+	_, inServer := serverMethodInfos[method]
+	_, inClient := clientMethodInfos[method]
+	return inServer || inClient
+}
+
+func registerCustomMethod(apiName, method string, mu *sync.Mutex, methods *map[string]methodInfo, info methodInfo, allowOverride bool) error {
+	if method == "" {
+		return fmt.Errorf("mcp: %s: empty method name", apiName)
+	}
+	if isStandardMethod(method) {
+		return fmt.Errorf("mcp: %s: %q shadows a standard MCP method", apiName, method)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if existing, ok := (*methods)[method]; ok {
+		// Legacy override (MCPGODEBUG=allowcustommethodoverride=1) only applies
+		// to existing custom requests and must never overwrite a notification.
+		if !allowOverride || existing.flags&notification != 0 {
+			return fmt.Errorf("mcp: %s: %q is already registered", apiName, method)
+		}
+	}
+	*methods = maps.Clone(*methods)
+	(*methods)[method] = info
+	return nil
+}
+
+// NotifyCustomMethod sends a custom (non-standard) JSON-RPC notification on
+// session (either a [*ClientSession] or a [*ServerSession]).
+//
+// The method must have been registered via [AddClientSendingCustomNotification]
+// (for a [*ClientSession]) or [AddServerSendingCustomNotification] (for a
+// [*ServerSession]).
+func NotifyCustomMethod[P paramsPtr[PT], PT any](
+	ctx context.Context,
+	session Session,
+	method string,
+	params P,
+) error {
+	if method == "" {
+		return fmt.Errorf("mcp: NotifyCustomMethod: empty method name")
+	}
+	var req Request
+	var registerHint string
+	switch s := session.(type) {
+	case *ClientSession:
+		if s == nil {
+			return fmt.Errorf("mcp: NotifyCustomMethod: nil or unsupported session %T", session)
+		}
+		req = newClientRequest(s, orZero[Params](params))
+		registerHint = "AddClientSendingCustomNotification"
+	case *ServerSession:
+		if s == nil {
+			return fmt.Errorf("mcp: NotifyCustomMethod: nil or unsupported session %T", session)
+		}
+		req = newServerRequest(s, orZero[Params](params))
+		registerHint = "AddServerSendingCustomNotification"
+	default:
+		return fmt.Errorf("mcp: NotifyCustomMethod: nil or unsupported session %T", session)
+	}
+	if isStandardMethod(method) {
+		return fmt.Errorf("mcp: NotifyCustomMethod: %q shadows a standard MCP method", method)
+	}
+	info, ok := session.sendingMethodInfos()[method]
+	if !ok {
+		return fmt.Errorf("mcp: NotifyCustomMethod: %q is not registered; call %s first", method, registerHint)
+	}
+	if info.flags&notification == 0 {
+		return fmt.Errorf("mcp: NotifyCustomMethod: %q is registered as a request, not a notification", method)
+	}
+	return handleNotify(ctx, method, req)
 }
 
 func handleSend[R Result](ctx context.Context, method string, req Request) (R, error) {
@@ -349,7 +428,7 @@ func newServerMethodInfo[P paramsPtr[T], R Result, T any](d typedServerMethodHan
 // If isRequest is set, the method is treated as a request rather than a
 // notification.
 func newMethodInfo[P paramsPtr[T], R Result, T any](flags methodFlags) methodInfo {
-	return methodInfo{
+	info := methodInfo{
 		flags: flags,
 		unmarshalParams: func(m json.RawMessage) (Params, error) {
 			var p P
@@ -379,6 +458,10 @@ func newMethodInfo[P paramsPtr[T], R Result, T any](flags methodFlags) methodInf
 		// the signature as the unpointered type.
 		newResult: func() Result { return reflect.New(reflect.TypeFor[R]().Elem()).Interface().(R) },
 	}
+	if flags&notification != 0 {
+		info.newResult = nil
+	}
+	return info
 }
 
 // serverMethod is glue for creating a typedMethodHandler from a method on Server.

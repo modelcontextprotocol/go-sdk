@@ -243,6 +243,10 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 		propagateCancellation = cp.propagateCancellation()
 	}
 	dropper, _ := unwrapConn[jsonrpc2.ResponseDropper](mcpConn)
+	var onNotificationFinished func()
+	if l, ok := unwrapConn[notificationFinishedListener](mcpConn); ok {
+		onNotificationFinished = l.notificationFinished
+	}
 	_ = jsonrpc2.NewConnection(ctx, jsonrpc2.ConnectionConfig{
 		Reader:    mcpConn,
 		Writer:    mcpConn,
@@ -258,8 +262,9 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 		OnResponseWriteError: func(req *jsonrpc2.Request, err error) {
 			logger.Warn("failed to write response", "method", req.Method, "id", req.ID.Raw(), "error", err)
 		},
-		PropagateCancellation: propagateCancellation,
-		ResponseDropper:       dropper,
+		OnNotificationFinished: onNotificationFinished,
+		PropagateCancellation:  propagateCancellation,
+		ResponseDropper:        dropper,
 	})
 	assert(preempter.conn != nil, "unbound preempter")
 	return h, nil
@@ -273,6 +278,13 @@ func connect[H handler, State any](ctx context.Context, t Transport, b binder[H,
 // when the carrier observes the peer going away.
 type cancellationPropagator interface {
 	propagateCancellation() bool
+}
+
+// notificationFinishedListener is an optional interface implemented by a
+// [Connection] that wants to be notified once each incoming notification has
+// finished processing in the jsonrpc2 layer.
+type notificationFinishedListener interface {
+	notificationFinished()
 }
 
 // A canceller is a jsonrpc2.Preempter that cancels in-flight requests on MCP

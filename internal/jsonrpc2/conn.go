@@ -38,9 +38,10 @@ type Connection struct {
 	responseDropper ResponseDropper
 	handler         Handler
 
-	onInternalError      func(error)
-	onResponseWriteError func(*Request, error)
-	onDone               func()
+	onInternalError        func(error)
+	onResponseWriteError   func(*Request, error)
+	onNotificationFinished func()
+	onDone                 func()
 }
 
 // inFlightState records the state of the incoming and outgoing calls on a
@@ -210,6 +211,11 @@ type ConnectionConfig struct {
 	// the handler finished. The response is lost: the peer never receives it.
 	OnResponseWriteError func(*Request, error) // optional
 
+	// OnNotificationFinished, if set, is called once after each incoming
+	// notification is processed, so transports that must wait for handlers to
+	// drain before releasing a short-lived carrier can block until it fires.
+	OnNotificationFinished func() // optional
+
 	// PropagateCancellation controls whether cancellation of the context
 	// passed to [NewConnection] is observable by request handlers.
 	//
@@ -235,13 +241,14 @@ func NewConnection(ctx context.Context, cfg ConnectionConfig) *Connection {
 	}
 
 	c := &Connection{
-		state:                inFlightState{closer: cfg.Closer},
-		done:                 make(chan struct{}),
-		writer:               cfg.Writer,
-		responseDropper:      cfg.ResponseDropper,
-		onDone:               cfg.OnDone,
-		onInternalError:      cfg.OnInternalError,
-		onResponseWriteError: cfg.OnResponseWriteError,
+		state:                  inFlightState{closer: cfg.Closer},
+		done:                   make(chan struct{}),
+		writer:                 cfg.Writer,
+		responseDropper:        cfg.ResponseDropper,
+		onDone:                 cfg.OnDone,
+		onInternalError:        cfg.OnInternalError,
+		onResponseWriteError:   cfg.OnResponseWriteError,
+		onNotificationFinished: cfg.OnNotificationFinished,
 	}
 	c.handler = cfg.Bind(c)
 	c.start(ctx, cfg.Reader, cfg.Preempter)
@@ -792,6 +799,9 @@ func (c *Connection) finishIncoming(req *incomingRequest) {
 		}
 		s.incoming--
 	})
+	if !req.IsCall() && c.onNotificationFinished != nil {
+		c.onNotificationFinished()
+	}
 }
 
 // write is used by all things that write outgoing messages, including replies.

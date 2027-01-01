@@ -6205,3 +6205,212 @@ func TestStreamableStateful_MissingProtocolVersionHeader(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamableCustomNotifications(t *testing.T) {
+	type noteParams struct {
+		ParamsBase
+		Text string `json:"text"`
+	}
+
+	ctx := t.Context()
+	const (
+		c2sMethod = "com.example/ping"
+		s2cMethod = "com.example/update"
+	)
+
+	serverReceived := make(chan *ServerRequest[*noteParams], 5)
+	server := NewServer(testImpl, nil)
+	if err := AddServerReceivingCustomNotification(server, c2sMethod, func(_ context.Context, req *ServerRequest[*noteParams]) error {
+		serverReceived <- req
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddServerSendingCustomNotification[*noteParams](server, s2cMethod); err != nil {
+		t.Fatal(err)
+	}
+	AddTool(server, &Tool{Name: "notify"}, func(ctx context.Context, req *CallToolRequest, _ struct{}) (*CallToolResult, struct{}, error) {
+		if err := NotifyCustomMethod(ctx, req.Session, s2cMethod, &noteParams{Text: "from-tool"}); err != nil {
+			return nil, struct{}{}, err
+		}
+		return &CallToolResult{Content: []Content{&TextContent{Text: "done"}}}, struct{}{}, nil
+	})
+
+	handler := NewStreamableHTTPHandler(
+		func(*http.Request) *Server { return server },
+		&StreamableHTTPOptions{Stateless: true},
+	)
+	t.Cleanup(handler.closeAll)
+	httpServer := httptest.NewServer(handler)
+	t.Cleanup(httpServer.Close)
+
+	clientReceived := make(chan *ClientRequest[*noteParams], 1)
+	client := NewClient(testImpl, nil)
+	if err := AddClientSendingCustomNotification[*noteParams](client, c2sMethod); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddClientReceivingCustomNotification(client, s2cMethod, func(_ context.Context, req *ClientRequest[*noteParams]) error {
+		clientReceived <- req
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := client.Connect(ctx, &StreamableClientTransport{
+		Endpoint: httpServer.URL,
+	}, &ClientSessionOptions{ProtocolVersion: protocolVersion20260728})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+
+	t.Run("client to server", func(t *testing.T) {
+		for i := range 5 {
+			want := fmt.Sprintf("msg-%d", i)
+			if err := NotifyCustomMethod(ctx, cs, c2sMethod, &noteParams{Text: want}); err != nil {
+				t.Fatalf("NotifyCustomMethod(%d): %v", i, err)
+			}
+			select {
+			case req := <-serverReceived:
+				if req.ID.IsValid() {
+					t.Errorf("notification %d unexpectedly carried ID %v", i, req.ID)
+				}
+				if req.Params == nil || req.Params.Text != want {
+					t.Errorf("notification %d text = %v, want %q", i, req.Params, want)
+				}
+				if req.Extra == nil {
+					t.Errorf("notification %d Extra is nil, want HTTP headers", i)
+				} else if got := req.Extra.Header.Get(protocolVersionHeader); got != protocolVersion20260728 {
+					t.Errorf("notification %d Extra.Header[%q] = %q, want %q",
+						i, protocolVersionHeader, got, protocolVersion20260728)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for notification %d", i)
+			}
+		}
+	})
+
+	t.Run("server to client", func(t *testing.T) {
+		if _, err := cs.CallTool(ctx, &CallToolParams{Name: "notify"}); err != nil {
+			t.Fatalf("CallTool: %v", err)
+		}
+		select {
+		case req := <-clientReceived:
+			if req.ID.IsValid() {
+				t.Errorf("notification unexpectedly carried ID %v", req.ID)
+			}
+			if req.Params == nil || req.Params.Text != "from-tool" {
+				t.Errorf("notification params = %v, want Text=%q", req.Params, "from-tool")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for server->client custom notification")
+		}
+	})
+}
+
+// TestStreamableEmptySessionIDCustomNotification exercises the ephemeral
+// stateful path (Stateless: false, GetSessionID returns ""): 202 Accepted
+// must only be written after the notification handler has run, otherwise
+// the deferred session.Close races the dispatch and drops the notification.
+func TestStreamableEmptySessionIDCustomNotification(t *testing.T) {
+	type noteParams struct {
+		ParamsBase
+		Text string `json:"text"`
+	}
+	const method = "com.example/ping"
+
+	var got string
+	server := NewServer(testImpl, &ServerOptions{
+		GetSessionID: func() string { return "" },
+	})
+	if err := AddServerReceivingCustomNotification(server, method, func(_ context.Context, req *ServerRequest[*noteParams]) error {
+		got = req.Params.Text
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, nil)
+	t.Cleanup(handler.closeAll)
+
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","method":%q,"params":{"text":"hello"}}`, method)
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", rec.Code)
+	}
+	if got != "hello" {
+		t.Errorf("handler got %q, want %q (did not run before 202 Accepted)", got, "hello")
+	}
+}
+
+// TestStreamableNotificationCancellation verifies PropagateRequestCancellation
+// on the stateless 2026-07-28 path: false leaves the notification handler's
+// context uncanceled when the HTTP request is canceled, true cancels it.
+func TestStreamableNotificationCancellation(t *testing.T) {
+	type noteParams struct{ ParamsBase }
+	const method = "com.example/wait"
+
+	for _, propagate := range []bool{false, true} {
+		name := "propagate false"
+		if propagate {
+			name = "propagate true"
+		}
+		t.Run(name, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var ctxErr error
+
+			server := NewServer(testImpl, nil)
+			if err := AddServerReceivingCustomNotification(server, method, func(ctx context.Context, _ *ServerRequest[*noteParams]) error {
+				close(started)
+				select {
+				case <-ctx.Done():
+				case <-release:
+				}
+				ctxErr = ctx.Err()
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			handler := NewStreamableHTTPHandler(
+				func(*http.Request) *Server { return server },
+				&StreamableHTTPOptions{
+					Stateless:                    true,
+					PropagateRequestCancellation: propagate,
+				},
+			)
+			t.Cleanup(handler.closeAll)
+
+			reqCtx, cancel := context.WithCancel(t.Context())
+			body := fmt.Sprintf(`{"jsonrpc":"2.0","method":%q,"params":{}}`, method)
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)).WithContext(reqCtx)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set(protocolVersionHeader, protocolVersion20260728)
+
+			done := make(chan struct{})
+			go func() {
+				handler.ServeHTTP(httptest.NewRecorder(), req)
+				close(done)
+			}()
+
+			<-started
+			cancel()
+			if !propagate {
+				close(release)
+			}
+			<-done
+			if propagate && ctxErr == nil {
+				t.Error("handler ctx.Err() = nil, want cancellation with PropagateRequestCancellation=true")
+			}
+			if !propagate && ctxErr != nil {
+				t.Errorf("handler ctx.Err() = %v, want nil with PropagateRequestCancellation=false", ctxErr)
+			}
+		})
+	}
+}

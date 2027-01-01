@@ -1010,9 +1010,16 @@ type streamableServerConn struct {
 	// protocolVersion is the version negotiated for this session, updated via
 	// serverSessionUpdated.
 	protocolVersion string
+
+	// pendingNotifications and notificationsDone let an ephemeral POST
+	// (stateless or empty session ID) block until jsonrpc2 reports every
+	// notification it published has been handled. Guarded by mu.
+	pendingNotifications int
+	notificationsDone    chan struct{}
 }
 
 var _ serverConnection = (*streamableServerConn)(nil)
+var _ notificationFinishedListener = (*streamableServerConn)(nil)
 
 func (c *streamableServerConn) SessionID() string {
 	return c.sessionID
@@ -1031,6 +1038,35 @@ func (c *streamableServerConn) isStateless() bool {
 // the client TCP-disconnects.
 func (c *streamableServerConn) propagateCancellation() bool {
 	return c.shouldPropagateCancellation
+}
+
+// expectNotifications reserves n completions and returns a channel closed by
+// notificationFinished once all n have been reported.
+func (c *streamableServerConn) expectNotifications(n int) <-chan struct{} {
+	if n <= 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pendingNotifications = n
+	c.notificationsDone = make(chan struct{})
+	return c.notificationsDone
+}
+
+// notificationFinished implements [notificationFinishedListener]. It
+// decrements the expected-notifications counter and wakes any servePOST
+// waiting on the last completion.
+func (c *streamableServerConn) notificationFinished() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pendingNotifications == 0 {
+		return
+	}
+	c.pendingNotifications--
+	if c.pendingNotifications == 0 && c.notificationsDone != nil {
+		close(c.notificationsDone)
+		c.notificationsDone = nil
+	}
 }
 
 // serverSessionUpdated implements [serverConnection].
@@ -1689,6 +1725,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 
 	calls := make(map[jsonrpc.ID]struct{})
 	var callID jsonrpc.ID
+	var numNotifications int
 	tokenInfo := auth.TokenInfoFromContext(req.Context())
 	isInitialize := false
 	isSubscriptionsListen := false
@@ -1843,6 +1880,8 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 						stream.close(args.RetryAfter)
 					}
 				}
+			} else {
+				numNotifications++
 			}
 		}
 	}
@@ -1884,12 +1923,27 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 	//
 	// [§2.1.4]: https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#sending-messages-to-the-server
 	if len(calls) == 0 {
+		// On an ephemeral connection the caller runs defer session.Close()
+		// right after ServeHTTP returns, so wait for jsonrpc2 to signal
+		// every notification it processed before returning 202.
+		var notificationsDone <-chan struct{}
+		if c.stateless || c.sessionID == "" {
+			notificationsDone = c.expectNotifications(numNotifications)
+		}
 		for _, msg := range incoming {
 			select {
 			case c.incoming <- msg:
 			case <-c.done:
 				// The session is closing. Since we haven't yet written any data to the
 				// response, we can signal to the client that the session is gone.
+				http.Error(w, "session is closing", http.StatusNotFound)
+				return
+			}
+		}
+		if notificationsDone != nil {
+			select {
+			case <-notificationsDone:
+			case <-c.done:
 				http.Error(w, "session is closing", http.StatusNotFound)
 				return
 			}
