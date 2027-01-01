@@ -18,6 +18,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
+// validateParamHeaders checks the Mcp-Param headers of a tools/call request
+// against the x-mcp-header annotations in tool's input schema.
+func validateParamHeaders(header http.Header, msg *jsonrpc.Request, tool *Tool) error {
+	return validateParamBindings(header, msg, extractParamHeaderAnnotations(tool))
+}
+
 func TestExtractName(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -2146,5 +2152,48 @@ func TestValidateMcpHeadersRepeated(t *testing.T) {
 				t.Errorf("validateMcpHeaders() = %q, want substring %q", err, want)
 			}
 		})
+	}
+}
+
+// TestParamHeadersExtractedAtAddTool verifies that the server reads a tool's
+// x-mcp-header bindings once, when the tool is added, rather than re-encoding
+// its input schema on every tools/call (#1656). AddTool forbids modifying the
+// tool afterward, so the bindings it extracted are the ones that apply.
+func TestParamHeadersExtractedAtAddTool(t *testing.T) {
+	s := NewServer(&Implementation{Name: "test", Version: "1"}, nil)
+	tool := &Tool{
+		Name: "query",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"region": map[string]any{"type": "string", "x-mcp-header": "Region"},
+			},
+		},
+	}
+	s.AddTool(tool, func(context.Context, *CallToolRequest) (*CallToolResult, error) {
+		return &CallToolResult{}, nil
+	})
+	// Drop the annotation from the schema. A server that re-reads the schema
+	// at call time would no longer require the header.
+	tool.InputSchema = map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"region": map[string]any{"type": "string"}},
+	}
+
+	lookup := func(name string) (*serverTool, bool) { return s.tools.get(name) }
+	msg := &jsonrpc.Request{
+		Method: "tools/call",
+		Params: mustMarshal(&CallToolParams{Name: "query", Arguments: map[string]any{"region": "us-west1"}}),
+	}
+	header := http.Header{}
+	header.Set(protocolVersionHeader, minVersionForStandardHeaders)
+	header.Set(methodHeader, "tools/call")
+	header.Set(nameHeader, "query")
+	if err := validateMcpHeaders(header, msg, lookup); err == nil {
+		t.Fatal("validateMcpHeaders() without Mcp-Param-Region = nil, want error from the bindings extracted at AddTool")
+	}
+	header.Set(paramHeaderPrefix+"Region", "us-west1")
+	if err := validateMcpHeaders(header, msg, lookup); err != nil {
+		t.Errorf("validateMcpHeaders() with Mcp-Param-Region = %v, want nil", err)
 	}
 }

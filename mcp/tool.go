@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	internaljson "github.com/modelcontextprotocol/go-sdk/internal/json"
@@ -63,6 +64,21 @@ type ToolHandlerFor[In, Out any] func(_ context.Context, request *CallToolReques
 type serverTool struct {
 	tool    *Tool
 	handler ToolHandler
+
+	// paramHeaders holds the tool's x-mcp-header bindings. They are read
+	// from the input schema once: AddTool does so when the tool is added,
+	// and the tool must not be modified after that, so they cannot change.
+	paramHeadersOnce sync.Once
+	paramHeaders     []paramHeaderBinding
+}
+
+// paramHeaderBindings returns the tool's x-mcp-header bindings, extracting
+// them from its input schema on first use.
+func (st *serverTool) paramHeaderBindings() []paramHeaderBinding {
+	st.paramHeadersOnce.Do(func() {
+		st.paramHeaders = extractParamHeaderAnnotations(st.tool)
+	})
+	return st.paramHeaders
 }
 
 // applySchema validates whether data is valid JSON according to the provided

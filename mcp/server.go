@@ -385,6 +385,9 @@ func (s *Server) AddTool(t *Tool, h ToolHandler) {
 		panic(fmt.Errorf("AddTool %q: invalid parameter header annotations: %v", t.Name, err))
 	}
 	st := &serverTool{tool: t, handler: h}
+	// Read the x-mcp-header bindings now, so a tools/call does not
+	// re-encode the input schema to find them.
+	st.paramHeaderBindings()
 	// Assume there was a change, since add replaces existing tools.
 	// (It's possible a tool was replaced with an identical one, but not worth checking.)
 	// TODO: Batch these changes by size and time? The typescript SDK doesn't.
