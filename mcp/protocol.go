@@ -449,14 +449,39 @@ func (r *CallToolResult) NeedsInput() bool { return r.resultType == resultTypeIn
 // losing precision. The option will be removed in the 1.11.0 version of the SDK.
 var structuredcontentfloat64 = mcpgodebug.Value("structuredcontentfloat64")
 
+// callToolResultWire lists the fields of CallToolResult in its JSON order,
+// with each content in its wire form, so that one json.Marshal encodes it.
+type callToolResultWire struct {
+	Meta              Meta            `json:"_meta,omitempty"`
+	Content           []any           `json:"content"`
+	StructuredContent any             `json:"structuredContent,omitempty"`
+	IsError           bool            `json:"isError,omitempty"`
+	RequestState      string          `json:"requestState,omitempty"`
+	ResultType        resultType      `json:"resultType,omitempty"`
+	InputRequests     json.RawMessage `json:"inputRequests,omitempty"`
+}
+
 func (x *CallToolResult) MarshalJSON() ([]byte, error) {
-	type res CallToolResult // avoid recursion
-	type wire struct {
-		res
-		ResultType    resultType      `json:"resultType,omitempty"`
-		InputRequests json.RawMessage `json:"inputRequests,omitempty"` // shadows res.InputRequests
+	w := callToolResultWire{
+		Meta:              x.Meta,
+		StructuredContent: x.StructuredContent,
+		IsError:           x.IsError,
+		RequestState:      x.RequestState,
+		ResultType:        x.resultType,
 	}
-	w := wire{res: res(*x), ResultType: x.resultType}
+	if x.Content != nil {
+		w.Content = make([]any, len(x.Content))
+		for i, c := range x.Content {
+			if c == nil {
+				continue
+			}
+			cw, err := c.wire()
+			if err != nil {
+				return nil, err
+			}
+			w.Content[i] = cw
+		}
+	}
 	if x.InputRequests != nil {
 		ir, err := json.Marshal(x.InputRequests)
 		if err != nil {
