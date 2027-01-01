@@ -27,6 +27,22 @@ type CommandTransport struct {
 	// decoding a single inbound JSON-RPC frame. A value of 0 selects [DefaultMaxLineLength],
 	// a negative value disables the cap.
 	MaxLineLength int
+
+	// HTTP2 lets [Client.Connect] switch the connection from JSON-RPC to
+	// HTTP/2 on the subprocess's stdin/stdout when the server supports it, as
+	// proposed in transports-wg#66. See stdio_http2.go.
+	//
+	// EXPERIMENTAL: this field exists to validate the proposal and will change.
+	HTTP2 bool
+	// HTTP2Only starts HTTP/2 at byte zero, without legacy JSON-RPC
+	// discovery, for clients that support only [HTTP2StdioProtocolVersion].
+	// If the server answers with anything but HTTP/2, the connection fails.
+	//
+	// EXPERIMENTAL: this field exists to validate the proposal and will change.
+	HTTP2Only bool
+	// HTTP2StartTimeout bounds how long the client waits for the server to
+	// start HTTP/2. If zero, 10s is used.
+	HTTP2StartTimeout time.Duration
 }
 
 // Connect starts the command, and connects to it over stdin/stdout.
@@ -47,7 +63,11 @@ func (t *CommandTransport) Connect(ctx context.Context) (Connection, error) {
 	if td <= 0 {
 		td = defaultTerminateDuration
 	}
-	return newIOConnLimited(&pipeRWC{t.Command, stdout, stdin, td}, t.MaxLineLength), nil
+	pipes := &pipeRWC{t.Command, stdout, stdin, td}
+	if t.HTTP2 || t.HTTP2Only {
+		return newUpgradableConn(ctx, pipes, pipes, pipes, http2ClientOptions{only: t.HTTP2Only, startTimeout: t.HTTP2StartTimeout, maxLineLength: t.MaxLineLength})
+	}
+	return newIOConnLimited(pipes, t.MaxLineLength), nil
 }
 
 // A pipeRWC is an io.ReadWriteCloser that communicates with a subprocess over
