@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -554,5 +555,49 @@ func BenchmarkMemoryEventStore(b *testing.B) {
 			}
 			b.ReportMetric(float64(test.datasize)*float64(b.N)/time.Since(start).Seconds(), "bytes/s")
 		})
+	}
+}
+
+func TestWriteEvent(t *testing.T) {
+	rec := httptest.NewRecorder()
+	data := []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`)
+	n, err := writeEvent(rec, Event{Name: "message", ID: "7", Data: data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "event: message\nid: 7\ndata: " + string(data) + "\n\n"
+	if got := rec.Body.String(); got != want {
+		t.Errorf("writeEvent wrote %q, want %q", got, want)
+	}
+	if n != len(want) {
+		t.Errorf("writeEvent returned n = %d, want %d", n, len(want))
+	}
+}
+
+type failingWriter struct {
+	*httptest.ResponseRecorder
+	writes, failAt int
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == w.failAt {
+		return 0, errors.New("write failed")
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestWriteEventStopsAfterFailedWrite(t *testing.T) {
+	w := &failingWriter{ResponseRecorder: httptest.NewRecorder(), failAt: 2}
+	n, err := writeEvent(w, Event{Name: "message", Data: []byte(`{}`)})
+	if err == nil {
+		t.Fatal("writeEvent succeeded, want an error")
+	}
+	want := "event: message\ndata: "
+	if got := w.Body.String(); got != want {
+		t.Errorf("writeEvent wrote %q, want %q", got, want)
+	}
+	if n != len(want) {
+		t.Errorf("writeEvent returned n = %d, want %d", n, len(want))
 	}
 }
